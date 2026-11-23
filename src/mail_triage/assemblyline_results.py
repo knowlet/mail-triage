@@ -21,7 +21,13 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from mail_triage.transport import ConnectorError, EndpointPolicy, build_client
+from mail_triage.transport import (
+    ConnectorError,
+    EndpointPolicy,
+    OperationCancelled,
+    build_client,
+    run_cancellable,
+)
 
 Sid = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -162,39 +168,10 @@ async def _cancellable[T](
     *,
     deadline: float | None = None,
 ) -> T:
-    task = asyncio.create_task(operation)
-    stop = asyncio.create_task(cancel.wait()) if cancel is not None else None
-
-    async def settle(pending: asyncio.Task[object]) -> None:
-        current = asyncio.current_task()
-        cancellations = current.cancelling() if current is not None else 0
-        if not pending.done():
-            pending.cancel()
-        try:
-            # A request's own cleanup budget must not outlive the polling budget.
-            async with asyncio.timeout_at(deadline):
-                await pending
-        except asyncio.CancelledError:
-            # Ignore the child's cancellation, never a new cancellation of this caller.
-            if current is not None and current.cancelling() > cancellations:
-                raise
-        except Exception:
-            # The primary request outcome is handled by the caller, not cleanup.
-            pass
-
     try:
-        if stop is not None:
-            done, _ = await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
-            if stop in done:
-                raise _PollingCancelled
-        # Parent cancellation must reach this scope immediately, before child cleanup.
-        return await asyncio.shield(task)
-    finally:
-        try:
-            await settle(task)
-        finally:
-            if stop is not None:
-                await settle(stop)
+        return await run_cancellable(operation, cancel, deadline=deadline)
+    except OperationCancelled:
+        raise _PollingCancelled from None
 
 
 async def _wait_interval(
@@ -331,6 +308,7 @@ async def poll_submission(
         ) -> bytes:
             if cancel is not None and cancel.is_set():
                 raise _PollingCancelled
+            index = len(requests)
             requests.append(
                 ReadProvenance(operation=operation, route=path, requested_at=datetime.now(UTC))
             )
@@ -342,10 +320,12 @@ async def poll_submission(
                 cancel,
                 deadline=deadline,
             )
-            requests[-1] = ReadProvenance(
+            # Bind this completion to the slot reserved above. requests[-1] would
+            # attach it to whichever read finished last if two reads overlapped.
+            requests[index] = ReadProvenance(
                 operation=operation,
                 route=path,
-                requested_at=requests[-1].requested_at,
+                requested_at=requests[index].requested_at,
                 observed_at=datetime.now(UTC),
                 http_status=response.status_code,
                 response_sha256=hashlib.sha256(response.content).hexdigest(),

@@ -1,16 +1,21 @@
 """End-to-end connector orchestration with local HTTP mocks, never live services."""
 
+import argparse
 import asyncio
 import hashlib
 import io
 import json
+import os
+import signal
 import stat
+import threading
 from pathlib import Path
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
+from mail_triage import connector_cli, graph_ingest
 from mail_triage.assemblyline_results import PollingPolicy
 from mail_triage.cli import main
 from mail_triage.connections import ExplicitCredentials, ingest_graph_case, resume_assemblyline_case
@@ -26,7 +31,7 @@ from mail_triage.contract_demo import (
 from mail_triage.model_adapter import ModelConfig
 from mail_triage.schemas import Report
 from mail_triage.service_adapters import AssemblylineConfig, SublimeConfig
-from mail_triage.transport import ConnectorError
+from mail_triage.transport import ConnectorError, EndpointPolicy
 
 FIXTURE = Path(__file__).parent.parent / "fixtures" / "synthetic-phish.eml"
 
@@ -537,3 +542,209 @@ def test_cancellation_after_sublime_dispatch_prevents_model_post(tmp_path):
     assert result.model.status == "NOT_RUN"
     assert result.status == "PARTIAL"
     assert not any(item["logical_host"] == "model.example.invalid" for item in calls)
+
+
+def test_ingest_cancel_aborts_inflight_graph_get_before_any_case(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        cancel = asyncio.Event()
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+        calls: list[str] = []
+        normal = demo_transport(FIXTURE.read_bytes(), [])
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request.url.path)
+            if len(calls) == 1:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            return await normal.handle_async_request(request)
+
+        task = asyncio.create_task(
+            ingest_graph_case(
+                demo_settings(),
+                credentials(),
+                message_id=DEMO_MESSAGE_ID,
+                attachment_id=DEMO_ATTACHMENT_ID,
+                output=tmp_path / "case",
+                inner=httpx.MockTransport(handler),
+                cancel=cancel,
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        cancel.set()
+        with pytest.raises(ConnectorError, match="^cancelled$"):
+            await asyncio.wait_for(task, timeout=2)
+        assert stopped.is_set()
+        assert len(calls) == 1
+        assert not (tmp_path / "case").exists()
+
+    asyncio.run(scenario())
+
+
+def test_sigint_during_polling_run_aborts_inflight_graph_get(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+        return httpx.Response(500)
+
+    real_build = graph_ingest.build_client
+
+    def build_client(
+        policy: EndpointPolicy,
+        routes: set[tuple[str, str]],
+        inner: httpx.AsyncBaseTransport | None = None,
+    ) -> httpx.AsyncClient:
+        return real_build(policy, routes, inner or httpx.MockTransport(handler))
+
+    monkeypatch.setattr(graph_ingest, "build_client", build_client)
+    args = argparse.Namespace(
+        command="graph-ingest",
+        message_id=DEMO_MESSAGE_ID,
+        attachment_id=DEMO_ATTACHMENT_ID,
+        out=tmp_path / "case",
+    )
+
+    async def run() -> None:
+        task = asyncio.create_task(
+            connector_cli._configured(args, polling_settings(), credentials())
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        os.kill(os.getpid(), signal.SIGINT)
+        with pytest.raises(ConnectorError, match="^cancelled$"):
+            await asyncio.wait_for(task, timeout=2)
+
+    asyncio.run(run())
+    assert stopped.is_set()
+    assert len(calls) == 1
+    assert not args.out.exists()
+
+
+def test_concurrent_readbacks_do_not_interleave_shared_snapshots(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    execute(case)
+    original = FIXTURE.read_bytes()
+    digest = hashlib.sha256(original).hexdigest()
+    active = 0
+    peak = 0
+    guard = threading.Lock()
+    scores: dict[int, int] = {}
+
+    def transport() -> httpx.MockTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal active, peak
+            if "/is_completed/" in request.url.path:
+                with guard:
+                    active += 1
+                    peak = max(peak, active)
+                    ident = threading.get_ident()
+                    scores.setdefault(ident, 100 + len(scores))
+                try:
+                    await asyncio.sleep(0.2)
+                finally:
+                    with guard:
+                        active -= 1
+                return httpx.Response(
+                    200,
+                    json={"api_status_code": 200, "api_error_message": "", "api_response": True},
+                )
+            if "/full/" in request.url.path:
+                with guard:
+                    score = scores[threading.get_ident()]
+                return httpx.Response(
+                    200,
+                    json={
+                        "api_status_code": 200,
+                        "api_error_message": "",
+                        "api_response": {
+                            "sid": "synthetic-submission",
+                            "state": "completed",
+                            "max_score": score,
+                            "file_count": 1,
+                            "error_count": 0,
+                            "files": [{"sha256": digest}],
+                            "results": {
+                                "synthetic-result": {
+                                    "partial": False,
+                                    "response": {"service_name": "SyntheticStatic"},
+                                }
+                            },
+                            "errors": {},
+                            "missing_result_keys": [],
+                            "missing_error_keys": [],
+                            "missing_file_keys": [],
+                        },
+                    },
+                )
+            raise AssertionError(request.url.path)
+
+        return httpx.MockTransport(handler)
+
+    errors: list[Exception] = []
+
+    def run() -> None:
+        try:
+            asyncio.run(
+                resume_assemblyline_case(
+                    polling_settings(max_polls=1),
+                    credentials(),
+                    case=case,
+                    inner=transport(),
+                )
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    workers = [threading.Thread(target=run) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=8)
+    assert errors == []
+    assert all(not worker.is_alive() for worker in workers)
+    assert peak == 1
+    analysis = json.loads((case / "assemblyline-analysis.json").read_text())
+    connectors = json.loads((case / "connectors.json").read_text())
+    report = json.loads((case / "report.json").read_text())
+    score = analysis["analysis"]["raw_max_score"]
+    assert connectors["assemblyline_analysis"]["analysis"]["raw_max_score"] == score
+    observations = report["reputation"]["assemblyline"]["observations"]
+    assert any(f"Raw external max_score: {score}" in item for item in observations)
+    histories = list(case.glob("assemblyline-readback-*.json"))
+    assert len(histories) == 2
+    snapshot = (case / "assemblyline-analysis.json").read_bytes()
+    assert snapshot in {path.read_bytes() for path in histories}
+    assert {json.loads(path.read_text())["analysis"]["raw_max_score"] for path in histories} == set(
+        scores.values()
+    )
+
+
+def test_readback_uses_the_shared_report_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = tmp_path / "case"
+    execute(case)
+    monkeypatch.setattr("mail_triage.reporting.MAX_REPORT_BYTES", 128)
+    calls: list[dict[str, object]] = []
+    with pytest.raises(ConnectorError, match="saved_case_rejected"):
+        asyncio.run(
+            resume_assemblyline_case(
+                polling_settings(),
+                credentials(),
+                case=case,
+                inner=demo_transport(FIXTURE.read_bytes(), calls),
+            )
+        )
+    assert calls == []

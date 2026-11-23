@@ -18,6 +18,7 @@ from mail_triage.connections import (
 )
 from mail_triage.contract_demo import run_demo
 from mail_triage.ingest import IngestError, read_eml
+from mail_triage.reporting import ReportLimitError
 from mail_triage.schemas import Limits
 from mail_triage.transport import ConnectorError
 
@@ -42,6 +43,10 @@ async def _configured(
     loop = asyncio.get_running_loop()
     previous_handler = signal.getsignal(signal.SIGINT)
     installed = False
+    # Polling installs this handler for the whole command, including the Graph
+    # reads that run first. add_signal_handler replaces asyncio's task-cancelling
+    # SIGINT hook, so those reads must abort when the event is set. Without
+    # polling, the default hook still cancels the in-flight request directly.
     if settings.assemblyline.polling.enabled:
         try:
             loop.add_signal_handler(signal.SIGINT, cancel.set)
@@ -96,6 +101,9 @@ def connector_main(args: argparse.Namespace) -> int:
     except ConnectorError as exc:
         print(json.dumps({"error": exc.code}), file=sys.stderr)
         return 130 if exc.code == "cancelled" else 2
+    except ReportLimitError:
+        print(json.dumps({"error": "report_too_large"}), file=sys.stderr)
+        return 2
     except (IngestError, ValueError, RecursionError):
         print(json.dumps({"error": "input_rejected"}), file=sys.stderr)
         return 2

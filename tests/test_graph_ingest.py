@@ -346,3 +346,77 @@ def test_http_failures_do_not_follow_links_or_leak_response(status: int) -> None
     assert exc.value.code in {"http_status", "redirect_rejected"}
     assert "sensitive" not in str(exc.value)
     assert len(seen) == 1
+
+
+def test_preset_cancel_event_makes_no_graph_request() -> None:
+    cancel = asyncio.Event()
+    cancel.set()
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(500)
+
+    with pytest.raises(ConnectorError, match="^cancelled$"):
+        asyncio.run(
+            GraphAdapter(config(), inner=httpx.MockTransport(handle)).fetch(
+                MESSAGE_ID, ATTACHMENT_ID, token=TOKEN, cancel=cancel
+            )
+        )
+    assert seen == []
+
+
+def test_cancel_event_aborts_inflight_graph_get_and_skips_later_gets() -> None:
+    async def scenario() -> None:
+        cancel = asyncio.Event()
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+        seen: list[bytes] = []
+
+        async def handle(request: httpx.Request) -> httpx.Response:
+            seen.append(request.url.raw_path)
+            if len(seen) == 1:
+                return httpx.Response(200, content=WRAPPER)
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+            return httpx.Response(200, json=metadata())
+
+        adapter = GraphAdapter(config(), inner=httpx.MockTransport(handle))
+        task = asyncio.create_task(
+            adapter.fetch(MESSAGE_ID, ATTACHMENT_ID, token=TOKEN, cancel=cancel)
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        cancel.set()
+        with pytest.raises(ConnectorError, match="^cancelled$"):
+            await asyncio.wait_for(task, timeout=2)
+        assert stopped.is_set()
+        assert len(seen) == 2
+
+    asyncio.run(scenario())
+
+
+def test_task_cancel_aborts_inflight_graph_get() -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def handle(request: httpx.Request) -> httpx.Response:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+            return httpx.Response(200, content=WRAPPER)
+
+        adapter = GraphAdapter(config(), inner=httpx.MockTransport(handle))
+        task = asyncio.create_task(adapter.fetch(MESSAGE_ID, ATTACHMENT_ID, token=TOKEN))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stopped.is_set()
+
+    asyncio.run(scenario())

@@ -14,7 +14,7 @@ from mail_triage.evidence import (
     reputation_evidence,
 )
 from mail_triage.ingest import IngestError, parse_eml, read_eml
-from mail_triage.reporting import write_case
+from mail_triage.reporting import ReportLimitError, write_case
 from mail_triage.schemas import Limits, Provenance, Report
 
 
@@ -109,6 +109,9 @@ def main(argv: list[str] | None = None) -> int:
         raw = read_eml(args.input, limits)
         report = build_report(raw, args.input.name, limits)
         write_case(args.out, raw, report)
+    except ReportLimitError:
+        print(json.dumps({"error": "report_too_large"}), file=sys.stderr)
+        return 2
     except IngestError as exc:
         # Ingest errors contain controlled diagnostics; encode controls before display.
         print(json.dumps({"error": "input_rejected", "detail": str(exc)}), file=sys.stderr)

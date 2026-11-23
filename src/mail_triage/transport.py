@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import re
 import ssl
+from collections.abc import Coroutine
 from urllib.parse import urlsplit
 
 import httpx
@@ -18,6 +19,56 @@ class ConnectorError(Exception):
     def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
+
+
+class OperationCancelled(Exception):
+    """A local cancellation event aborted the in-flight operation."""
+
+
+async def run_cancellable[T](
+    operation: Coroutine[object, object, T],
+    cancel: asyncio.Event | None,
+    *,
+    deadline: float | None = None,
+) -> T:
+    """Await one operation, aborting it when cancel is set.
+
+    External task cancellation still propagates after the operation task is
+    cancelled, so a Ctrl-C event and a cancelled parent both stop in-flight I/O.
+    """
+    task = asyncio.create_task(operation)
+    stop = asyncio.create_task(cancel.wait()) if cancel is not None else None
+
+    async def settle(pending: asyncio.Task[object]) -> None:
+        current = asyncio.current_task()
+        cancellations = current.cancelling() if current is not None else 0
+        if not pending.done():
+            pending.cancel()
+        try:
+            # Cleanup must not outlive an explicit polling deadline.
+            async with asyncio.timeout_at(deadline):
+                await pending
+        except asyncio.CancelledError:
+            # Ignore the child's cancellation, never a new cancellation of this caller.
+            if current is not None and current.cancelling() > cancellations:
+                raise
+        except Exception:
+            # The caller handles the primary outcome; cleanup must not replace it.
+            pass
+
+    try:
+        if stop is not None:
+            done, _pending = await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if stop in done:
+                raise OperationCancelled
+        # Parent cancellation must reach this scope immediately, before child cleanup.
+        return await asyncio.shield(task)
+    finally:
+        try:
+            await settle(task)
+        finally:
+            if stop is not None:
+                await settle(stop)
 
 
 def _address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:

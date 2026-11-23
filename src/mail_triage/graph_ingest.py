@@ -20,7 +20,13 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from mail_triage.ingest import IngestError, parse_eml
 from mail_triage.schemas import Limits
-from mail_triage.transport import ConnectorError, EndpointPolicy, build_client
+from mail_triage.transport import (
+    ConnectorError,
+    EndpointPolicy,
+    OperationCancelled,
+    build_client,
+    run_cancellable,
+)
 
 
 class GraphConfig(BaseModel):
@@ -121,6 +127,7 @@ class GraphAdapter:
         original_attachment_id: str,
         *,
         token: SecretStr,
+        cancel: asyncio.Event | None = None,
     ) -> GraphBundle:
         if not self.config.enabled:
             raise ConnectorError("not_enabled")
@@ -145,13 +152,20 @@ class GraphAdapter:
         headers = {"Authorization": f"Bearer {credential}"}
 
         async def get(client: httpx.AsyncClient, path: str, accept: str) -> httpx.Response:
-            response = await client.get(
-                endpoint.origin + path, headers={**headers, "Accept": accept}
+            if cancel is not None and cancel.is_set():
+                raise OperationCancelled
+            # Cancel the in-flight GET itself. Checking the event only between
+            # requests leaves the current Microsoft Graph read running.
+            response = await run_cancellable(
+                client.get(endpoint.origin + path, headers={**headers, "Accept": accept}),
+                cancel,
             )
             if response.status_code != 200:
                 raise ConnectorError("http_status")
             return response
 
+        if cancel is not None and cancel.is_set():
+            raise ConnectorError("cancelled")
         try:
             async with asyncio.timeout(endpoint.total_timeout):
                 async with build_client(endpoint, routes, inner=self.inner) as client:
@@ -165,6 +179,8 @@ class GraphAdapter:
                     original_response = await get(client, original_path, "message/rfc822")
                     original = original_response.content
                     self._validate_message(original, "invalid_original")
+        except OperationCancelled:
+            raise ConnectorError("cancelled") from None
         except ConnectorError:
             raise
         except TimeoutError:

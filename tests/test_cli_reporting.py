@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 
 from mail_triage.cli import build_report, main
-from mail_triage.reporting import render_html, write_case
+from mail_triage.reporting import (
+    MAX_REPORT_BYTES,
+    ReportLimitError,
+    read_report,
+    render_html,
+    write_case,
+)
 from mail_triage.schemas import Report
 
 FIXTURE = Path(__file__).parent.parent / "fixtures" / "synthetic-phish.eml"
@@ -155,3 +161,41 @@ def test_unclosed_domain_literal_is_rejected_without_case_or_traceback(
     assert "Traceback" not in captured.err
     assert not output.exists()
     assert not list(tmp_path.glob(".mail-triage-*"))
+
+
+def test_report_budget_is_the_eight_mebibyte_reader_ceiling() -> None:
+    assert MAX_REPORT_BYTES == 8 * 1024 * 1024
+
+
+def test_writer_refuses_report_json_the_reader_would_reject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mail_triage.reporting.MAX_REPORT_BYTES", 1024)
+    raw = FIXTURE.read_bytes()
+    report = build_report(raw, "synthetic.eml")
+    report.message.warnings.append("x" * 2000)
+    output = tmp_path / "case"
+    with pytest.raises(ReportLimitError):
+        write_case(output, raw, report)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".mail-triage-*"))
+
+
+def test_reader_rejects_the_same_oversize_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mail_triage.reporting.MAX_REPORT_BYTES", 32)
+    path = tmp_path / "report.json"
+    path.write_bytes(b"{" + b"x" * 32)
+    with pytest.raises(ReportLimitError):
+        read_report(path)
+
+
+def test_report_within_the_shared_budget_round_trips(tmp_path: Path) -> None:
+    raw = FIXTURE.read_bytes()
+    report = build_report(raw, "synthetic.eml")
+    output = tmp_path / "case"
+    write_case(output, raw, report)
+    loaded = read_report(output / "report.json")
+    assert loaded.provenance.sha256 == report.provenance.sha256
+    assert loaded.message.subject == report.message.subject

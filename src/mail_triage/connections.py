@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
 import tempfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -20,8 +23,8 @@ from mail_triage.graph_ingest import GraphAdapter, GraphAttachmentMetadata, Grap
 from mail_triage.ingest import read_eml
 from mail_triage.model_adapter import ModelConfig, configured_review
 from mail_triage.model_workflow import ModelReview
-from mail_triage.reporting import render_html, write_case
-from mail_triage.schemas import Check, Limits, Report
+from mail_triage.reporting import read_report, render_html, report_json_bytes, write_case
+from mail_triage.schemas import Check, Limits
 from mail_triage.service_adapters import (
     AssemblylineAdapter,
     AssemblylineConfig,
@@ -185,6 +188,47 @@ def _run_status(
     return "COMPLETED"
 
 
+@asynccontextmanager
+async def _serialize_case_readback(case: Path) -> AsyncIterator[None]:
+    """Hold the case directory so concurrent readbacks cannot mix its snapshot.
+
+    flock is on this open file description, so threads and processes that open
+    the same directory block each other. The lock covers the read-modify-write
+    of the shared report, connectors file, and latest analysis snapshot.
+    """
+
+    def acquire() -> int:
+        descriptor = os.open(case, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX)
+                    return descriptor
+                except InterruptedError:
+                    continue
+        except BaseException:
+            os.close(descriptor)
+            raise
+
+    def release(descriptor: int) -> None:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+
+    pending = asyncio.create_task(asyncio.to_thread(acquire))
+    try:
+        descriptor = await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        descriptor = await pending
+        await asyncio.shield(asyncio.to_thread(release, descriptor))
+        raise
+    try:
+        yield
+    finally:
+        await asyncio.shield(asyncio.to_thread(release, descriptor))
+
+
 def _persist_analysis(case: Path, analysis: PollingReport) -> None:
     contents = (analysis.model_dump_json(indent=2) + "\n").encode()
     # Each explicit readback retains its provenance; latest is a convenient atomic snapshot.
@@ -213,59 +257,66 @@ async def resume_assemblyline_case(
         raise ConnectorError("explicit_credentials_required")
     if case.is_symlink() or not case.is_dir():
         raise ConnectorError("case_rejected")
-    try:
-        saved = SavedAssemblylineSubmission.model_validate_json(
-            read_eml(case / "assemblyline-submission.json", Limits(max_raw_bytes=64 * 1024))
-        )
-        original = read_eml(case / "original.eml", settings.graph.limits)
-        report = Report.model_validate_json(
-            read_eml(case / "report.json", Limits(max_raw_bytes=8 * 1024 * 1024))
-        )
-        run = (
-            ConnectorRun.model_validate_json(
-                read_eml(case / "connectors.json", Limits(max_raw_bytes=1024 * 1024))
+    async with _serialize_case_readback(case):
+        if case.is_symlink() or not case.is_dir():
+            raise ConnectorError("case_rejected")
+        try:
+            saved = SavedAssemblylineSubmission.model_validate_json(
+                read_eml(case / "assemblyline-submission.json", Limits(max_raw_bytes=64 * 1024))
             )
-            if (case / "connectors.json").exists()
-            else None
+            original = read_eml(case / "original.eml", settings.graph.limits)
+            report = read_report(case / "report.json")
+            run = (
+                ConnectorRun.model_validate_json(
+                    read_eml(case / "connectors.json", Limits(max_raw_bytes=1024 * 1024))
+                )
+                if (case / "connectors.json").exists()
+                else None
+            )
+        except (ValueError, RecursionError):
+            raise ConnectorError("saved_case_rejected") from None
+        receipt = saved.receipt
+        expected_mode = "MOCK" if inner is not None else "CONFIGURED"
+        if (
+            saved.execution_mode != expected_mode
+            or receipt.execution_mode != ("MOCK" if inner is not None else "LIVE")
+            or saved.endpoint_policy_sha256 != _endpoint_identity(config)
+            or receipt.service != "assemblyline"
+            or receipt.status != "OBSERVED"
+            or receipt.external_id is None
+            or receipt.source_origin != config.endpoint.origin
+            or receipt.input_sha256 != hashlib.sha256(original).hexdigest()
+            or report.provenance.sha256 != receipt.input_sha256
+            or (run is not None and run.assemblyline != receipt)
+        ):
+            raise ConnectorError("saved_case_identity_mismatch")
+        analysis = await poll_submission(
+            config.endpoint,
+            config.username or "",
+            receipt.external_id,
+            receipt.input_sha256,
+            credentials.assemblyline_key,
+            config.polling,
+            inner=inner,
+            cancel=cancel,
         )
-    except (ValueError, RecursionError):
-        raise ConnectorError("saved_case_rejected") from None
-    receipt = saved.receipt
-    expected_mode = "MOCK" if inner is not None else "CONFIGURED"
-    if (
-        saved.execution_mode != expected_mode
-        or receipt.execution_mode != ("MOCK" if inner is not None else "LIVE")
-        or saved.endpoint_policy_sha256 != _endpoint_identity(config)
-        or receipt.service != "assemblyline"
-        or receipt.status != "OBSERVED"
-        or receipt.external_id is None
-        or receipt.source_origin != config.endpoint.origin
-        or receipt.input_sha256 != hashlib.sha256(original).hexdigest()
-        or report.provenance.sha256 != receipt.input_sha256
-        or (run is not None and run.assemblyline != receipt)
-    ):
-        raise ConnectorError("saved_case_identity_mismatch")
-    analysis = await poll_submission(
-        config.endpoint,
-        config.username or "",
-        receipt.external_id,
-        receipt.input_sha256,
-        credentials.assemblyline_key,
-        config.polling,
-        inner=inner,
-        cancel=cancel,
-    )
-    _persist_analysis(case, analysis)
-    report.reputation.assemblyline = _analysis_check(receipt, analysis)
-    if run is not None:
-        run.assemblyline_analysis = analysis
-        run.status = _run_status(receipt, run.sublime, run.model, analysis)
-        _save(
-            case / "connectors.json", (run.model_dump_json(indent=2) + "\n").encode(), replace=True
-        )
-    _save(case / "report.json", (report.model_dump_json(indent=2) + "\n").encode(), replace=True)
-    _save(case / "report.html", render_html(report).encode(), replace=True)
-    return analysis
+        report.reputation.assemblyline = _analysis_check(receipt, analysis)
+        if run is not None:
+            run.assemblyline_analysis = analysis
+            run.status = _run_status(receipt, run.sublime, run.model, analysis)
+        # Reject an unreadable report before replacing any snapshot file.
+        report_bytes = report_json_bytes(report)
+        html_bytes = render_html(report).encode()
+        _persist_analysis(case, analysis)
+        if run is not None:
+            _save(
+                case / "connectors.json",
+                (run.model_dump_json(indent=2) + "\n").encode(),
+                replace=True,
+            )
+        _save(case / "report.json", report_bytes, replace=True)
+        _save(case / "report.html", html_bytes, replace=True)
+        return analysis
 
 
 async def ingest_graph_case(
@@ -308,7 +359,10 @@ async def ingest_graph_case(
         raise ConnectorError("explicit_credentials_required")
 
     bundle = await GraphAdapter(settings.graph, inner=inner).fetch(
-        message_id, attachment_id, token=credentials.graph_token
+        message_id,
+        attachment_id,
+        token=credentials.graph_token,
+        cancel=cancel,
     )
     mock = inner is not None
     mode: Literal["MOCK", "CONFIGURED"] = "MOCK" if mock else "CONFIGURED"
@@ -358,9 +412,7 @@ async def ingest_graph_case(
             (saved.model_dump_json(indent=2) + "\n").encode(),
         )
         report.reputation.assemblyline = _analysis_check(assemblyline, None)
-        _save(
-            output / "report.json", (report.model_dump_json(indent=2) + "\n").encode(), replace=True
-        )
+        _save(output / "report.json", report_json_bytes(report), replace=True)
         _save(output / "report.html", render_html(report).encode(), replace=True)
         analysis = (
             await resume_assemblyline_case(
@@ -414,6 +466,6 @@ async def ingest_graph_case(
         assemblyline_analysis=analysis,
     )
     _save(output / "connectors.json", (run.model_dump_json(indent=2) + "\n").encode())
-    _save(output / "report.json", (report.model_dump_json(indent=2) + "\n").encode(), replace=True)
+    _save(output / "report.json", report_json_bytes(report), replace=True)
     _save(output / "report.html", render_html(report).encode(), replace=True)
     return run

@@ -8,7 +8,16 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from mail_triage.schemas import Check, Report
+from mail_triage.ingest import ResourceLimitError, read_eml
+from mail_triage.schemas import Check, Limits, Report
+
+# Readers and writers share this budget. A larger file can be stored only if the
+# reader will accept it; 8 MiB is the case-report ceiling.
+MAX_REPORT_BYTES = 8 * 1024 * 1024
+
+
+class ReportLimitError(ValueError):
+    """Serialized report JSON exceeds the shared read/write budget."""
 
 
 def _escape(value: object) -> str:
@@ -139,19 +148,37 @@ th {{white-space:nowrap; overflow-wrap:normal}}
 """
 
 
+def report_json_bytes(report: Report) -> bytes:
+    """Encode report JSON, refusing a file the matching reader cannot load."""
+    payload = (report.model_dump_json(indent=2) + "\n").encode("utf-8")
+    if len(payload) > MAX_REPORT_BYTES:
+        raise ReportLimitError("Report JSON exceeds the shared read/write limit.")
+    return payload
+
+
+def read_report(path: Path) -> Report:
+    """Load a case report using the same byte budget as report_json_bytes."""
+    try:
+        raw = read_eml(path, Limits(max_raw_bytes=MAX_REPORT_BYTES))
+    except ResourceLimitError:
+        raise ReportLimitError("Report JSON exceeds the shared read/write limit.") from None
+    return Report.model_validate_json(raw)
+
+
 def write_case(output: Path, raw: bytes, report: Report) -> None:
     """Write a new private case directory; refuse existing paths, including symlinks."""
     if report.provenance.sha256 != hashlib.sha256(
         raw
     ).hexdigest() or report.provenance.raw_bytes != len(raw):
         raise ValueError("Report provenance does not match the original bytes.")
+    payload = report_json_bytes(report)
     # Parent must already exist. Do not create a hierarchy derived from message data.
     output = output.absolute()
     temporary = Path(tempfile.mkdtemp(prefix=".mail-triage-", dir=output.parent))
     try:
         for filename, contents in (
             ("original.eml", raw),
-            ("report.json", (report.model_dump_json(indent=2) + "\n").encode("utf-8")),
+            ("report.json", payload),
             ("report.html", render_html(report).encode("utf-8")),
         ):
             path = temporary / filename
