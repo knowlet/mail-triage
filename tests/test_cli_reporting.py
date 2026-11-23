@@ -1,7 +1,9 @@
 """Real offline end-to-end tests, with authored message data and no model mocks."""
 
+import errno
 import hashlib
 import json
+import os
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -195,7 +197,49 @@ def test_report_within_the_shared_budget_round_trips(tmp_path: Path) -> None:
     raw = FIXTURE.read_bytes()
     report = build_report(raw, "synthetic.eml")
     output = tmp_path / "case"
-    write_case(output, raw, report)
+    os.close(write_case(output, raw, report))
     loaded = read_report(output / "report.json")
     assert loaded.provenance.sha256 == report.provenance.sha256
     assert loaded.message.subject == report.message.subject
+
+
+def test_replaced_case_directory_is_not_written_or_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    victim = parent / "victim"
+    victim.mkdir()
+    (victim / "keep-me").write_bytes(b"safe")
+    output = parent / "case"
+    raw = FIXTURE.read_bytes()
+    report = build_report(raw, "synthetic.eml")
+    real_rename = os.rename
+    swapped = False
+
+    def rename(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal swapped
+        if not swapped and Path(dst).name == "original.eml":
+            swapped = True
+            real_rename(output, parent / "held")
+            real_rename(victim, output)
+            if src_dir_fd is None and dst_dir_fd is None:
+                real_rename(src, dst)
+            else:
+                real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            raise OSError(errno.EIO, "injected")
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(os, "rename", rename)
+    with pytest.raises(OSError, match="injected"):
+        write_case(output, raw, report)
+    assert output.is_dir()
+    assert (output / "keep-me").read_bytes() == b"safe"
+    assert not (output / "original.eml").exists()
+    assert not (output / "report.json").exists()

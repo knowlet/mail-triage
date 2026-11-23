@@ -196,7 +196,7 @@ def test_signed_spf_pass_and_untrusted_header_isolation(tmp_path: Path) -> None:
     assert "source" in render_html(report) and "ACCEPTED" in render_html(report)
     assert KEY.hex() not in report.model_dump_json()
     out = tmp_path / "case"
-    write_case(out, RAW, report)
+    os.close(write_case(out, RAW, report))
     assert (out / "original.eml").read_bytes() == RAW
     assert (out.stat().st_mode & 0o777) == 0o700
     assert all((p.stat().st_mode & 0o777) == 0o600 for p in out.iterdir())

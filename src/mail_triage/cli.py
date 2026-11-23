@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -108,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         raw = read_eml(args.input, limits)
         report = build_report(raw, args.input.name, limits)
-        write_case(args.out, raw, report)
+        os.close(write_case(args.out, raw, report))
     except ReportLimitError:
         print(json.dumps({"error": "report_too_large"}), file=sys.stderr)
         return 2

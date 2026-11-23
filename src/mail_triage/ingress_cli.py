@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -70,7 +71,7 @@ def ingress_main(args: argparse.Namespace) -> int:
             assessment = assessment.model_copy(update={"reason_code": "evidence_input_unavailable"})
             report.authentication.trusted_ingress = assessment
             report.warnings[-1] = "Trusted ingress evidence input is unavailable or oversized."
-        write_case(args.out, raw, report)
+        os.close(write_case(args.out, raw, report))
     except FileExistsError:
         print(json.dumps({"error": "output_already_exists"}), file=sys.stderr)
         return 2

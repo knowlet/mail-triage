@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import errno
 import fcntl
 import hashlib
 import json
@@ -14,7 +15,7 @@ import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 from uuid import uuid4
 
 import httpx
@@ -130,7 +131,16 @@ def _save(path: Path, contents: bytes, *, replace: bool = False) -> None:
 MAX_SUBMISSION_BYTES = 64 * 1024
 MAX_CONNECTORS_BYTES = 1024 * 1024
 _FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
-_CASE_LOCK: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+
+
+class _Held(NamedTuple):
+    descriptor: int
+    task: asyncio.Task[object]
+    dev: int
+    ino: int
+
+
+_CASE_LOCK: contextvars.ContextVar[_Held | None] = contextvars.ContextVar(
     "mail_triage_case_lock", default=None
 )
 _LOCK_POLL_SECONDS = 0.01
@@ -177,17 +187,60 @@ def _create_temp(directory: int, contents: bytes) -> str:
     return name
 
 
+def _entry_kind(directory: int, name: str) -> str:
+    try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return "absent"
+    if stat.S_ISDIR(info.st_mode):
+        return "directory"
+    if stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        return "replaceable"
+    return "other"
+
+
 def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
-    """Stage every file, then publish those names through this directory fd only."""
+    """Stage every file, reject unsafe targets, then publish them as one set.
+
+    A directory occupying a target name fails before the first rename. If a
+    later rename fails, new names are removed and previous files are restored.
+    """
     staged: list[tuple[str, str]] = []
+    created: list[str] = []
+    backups: list[tuple[str, str]] = []
     try:
         for name, contents in files:
             _check_name(name)
+            kind = _entry_kind(directory, name)
+            if kind == "directory":
+                raise IsADirectoryError(errno.EISDIR, "case snapshot target is a directory", name)
+            if kind == "other":
+                raise OSError(errno.EINVAL, "case snapshot target is not a regular file", name)
             staged.append((_create_temp(directory, contents), name))
         for temporary, name in staged:
+            if _entry_kind(directory, name) == "absent":
+                os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+                created.append(name)
+                continue
+            backup = f".backup-{uuid4().hex}"
+            os.rename(name, backup, src_dir_fd=directory, dst_dir_fd=directory)
+            backups.append((backup, name))
             os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
         os.fsync(directory)
-        staged.clear()
+    except BaseException:
+        for name in reversed(created):
+            with suppress(OSError):
+                os.unlink(name, dir_fd=directory)
+        for backup, name in reversed(backups):
+            with suppress(OSError):
+                os.unlink(name, dir_fd=directory)
+            with suppress(OSError):
+                os.rename(backup, name, src_dir_fd=directory, dst_dir_fd=directory)
+        raise
+    else:
+        for backup, _name in backups:
+            with suppress(OSError):
+                os.unlink(backup, dir_fd=directory)
     finally:
         for temporary, _name in staged:
             with suppress(OSError):
@@ -329,36 +382,55 @@ async def _open_case(case: Path) -> int:
         raise
 
 
-async def _acquire_case(case: Path, cancel: asyncio.Event | None) -> int:
-    descriptor = await _open_case(case)
+def _directory_matches(case: Path, held: _Held) -> bool:
     try:
-        while True:
-            if _try_lock(descriptor):
-                return descriptor
-            # Someone else holds the directory. A cancel event must not sit inside
-            # a blocking flock until that owner finishes.
-            if cancel is not None and cancel.is_set():
-                raise ConnectorError("cancelled")
-            await asyncio.sleep(_LOCK_POLL_SECONDS)
-    except BaseException:
-        os.close(descriptor)
-        raise
+        info = os.stat(case, follow_symlinks=False)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == (held.dev, held.ino)
+
+
+async def _lock_directory(descriptor: int, cancel: asyncio.Event | None) -> None:
+    while True:
+        if _try_lock(descriptor):
+            return
+        # Someone else holds the directory. A cancel event must not sit inside
+        # a blocking flock until that owner finishes.
+        if cancel is not None and cancel.is_set():
+            raise ConnectorError("cancelled")
+        await asyncio.sleep(_LOCK_POLL_SECONDS)
 
 
 @asynccontextmanager
-async def _case_directory(case: Path, cancel: asyncio.Event | None = None) -> AsyncIterator[int]:
+async def _case_directory(
+    case: Path, cancel: asyncio.Event | None = None, *, directory: int | None = None
+) -> AsyncIterator[int]:
     """Own the case directory inode for one read-modify-write.
 
     The flock and every later open, rename, and fsync use this file descriptor.
-    Replacing the case path does not retarget the snapshot. The same task can
-    enter again, which is how ingest calls readback without a second flock.
+    Replacing the case path does not retarget the snapshot. A nested call from
+    the owning task reuses the fd only when the requested path is still that
+    inode. A task that merely inherited the context variable locks its own fd.
+    ``directory``, when given, is the descriptor returned by case creation.
     """
     held = _CASE_LOCK.get()
-    if held is not None:
-        yield held
+    task = asyncio.current_task()
+    if held is not None and task is not None and task is held.task:
+        if directory is not None or not _directory_matches(case, held):
+            raise ConnectorError("case_rejected")
+        yield held.descriptor
         return
-    descriptor = await _acquire_case(case, cancel)
-    token = _CASE_LOCK.set(descriptor)
+    descriptor = directory if directory is not None else await _open_case(case)
+    try:
+        await _lock_directory(descriptor, cancel)
+        info = os.fstat(descriptor)
+        if not stat.S_ISDIR(info.st_mode) or task is None:
+            raise ConnectorError("case_rejected")
+        state = _Held(descriptor, task, info.st_dev, info.st_ino)
+        token = _CASE_LOCK.set(state)
+    except BaseException:
+        os.close(descriptor)
+        raise
     try:
         yield descriptor
     finally:
@@ -517,8 +589,9 @@ async def ingest_graph_case(
         *report.message.warnings,
     ]
     # Preserve bytes before any POST. A later timeout leaves the case and intent records intact.
-    write_case(output, bundle.original, report)
-    async with _case_directory(output, cancel) as directory:
+    # Keep the creation fd. Reopening the path would accept a directory that replaced it.
+    case_directory = write_case(output, bundle.original, report)
+    async with _case_directory(output, cancel, directory=case_directory) as directory:
         _publish(
             directory,
             [
@@ -594,6 +667,10 @@ async def ingest_graph_case(
                     credential=credentials.model_key,
                     inner=inner,
                 )
+                # Polling SIGINT only sets the event. The review may already have
+                # returned; that result is not a completed ingestion.
+                if cancel is not None and cancel.is_set():
+                    model = ModelReview(status="NOT_RUN", reason="Skipped after cancellation.")
         report.reputation.assemblyline = _analysis_check(assemblyline, analysis)
         report.reputation.sublime = Check(status=sublime.status, reason=sublime.reason)
         report.model_stages["pydantic_ai"] = Check(

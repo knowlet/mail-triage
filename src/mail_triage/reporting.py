@@ -4,9 +4,10 @@ import hashlib
 import html
 import json
 import os
-import shutil
-import tempfile
+import stat
+from contextlib import suppress
 from pathlib import Path
+from uuid import uuid4
 
 from mail_triage.ingest import ResourceLimitError, read_eml
 from mail_triage.schemas import Check, Limits, Report
@@ -165,8 +166,58 @@ def read_report(path: Path) -> Report:
     return Report.model_validate_json(raw)
 
 
-def write_case(output: Path, raw: bytes, report: Report) -> None:
-    """Write a new private case directory; refuse existing paths, including symlinks."""
+def _write_private(directory: int, name: str, contents: bytes) -> None:
+    descriptor = os.open(
+        name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory
+    )
+    try:
+        os.fchmod(descriptor, 0o600)
+        view = memoryview(contents)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise OSError(0, "incomplete case write")
+            view = view[written:]
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _discard_children(directory: int) -> None:
+    for name in os.listdir(f"/proc/self/fd/{directory}"):
+        os.unlink(name, dir_fd=directory)
+
+
+def _same_directory(parent: int, name: str, identity: os.stat_result) -> bool:
+    try:
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(current.st_mode)
+        and current.st_dev == identity.st_dev
+        and current.st_ino == identity.st_ino
+    )
+
+
+def _drop_directory(parent: int, name: str, directory: int) -> None:
+    """Empty this directory fd and remove its name only when that name still points here."""
+    identity = os.fstat(directory)
+    with suppress(OSError):
+        _discard_children(directory)
+    os.close(directory)
+    if _same_directory(parent, name, identity):
+        with suppress(OSError):
+            os.rmdir(name, dir_fd=parent)
+
+
+def write_case(output: Path, raw: bytes, report: Report) -> int:
+    """Create a private case directory and return its O_RDONLY descriptor.
+
+    The caller closes the descriptor. Files are created through directory fds
+    opened once with O_NOFOLLOW, so replacing the case name cannot redirect the
+    writes or the failure cleanup onto another directory.
+    """
     if report.provenance.sha256 != hashlib.sha256(
         raw
     ).hexdigest() or report.provenance.raw_bytes != len(raw):
@@ -174,32 +225,56 @@ def write_case(output: Path, raw: bytes, report: Report) -> None:
     payload = report_json_bytes(report)
     # Parent must already exist. Do not create a hierarchy derived from message data.
     output = output.absolute()
-    temporary = Path(tempfile.mkdtemp(prefix=".mail-triage-", dir=output.parent))
+    name = output.name
+    if name in {"", ".", ".."} or "/" in name:
+        raise ValueError("Case directory name must be a single path component.")
+    parent = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temporary_name = f".mail-triage-{uuid4().hex}"
+    temporary: int | None = None
+    case: int | None = None
     try:
-        for filename, contents in (
+        try:
+            os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError(name)
+        os.mkdir(temporary_name, mode=0o700, dir_fd=parent)
+        temporary = os.open(
+            temporary_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
+        )
+        files = (
             ("original.eml", raw),
             ("report.json", payload),
             ("report.html", render_html(report).encode("utf-8")),
-        ):
-            path = temporary / filename
-            with path.open("xb") as stream:
-                os.chmod(path, 0o600)
-                stream.write(contents)
-                stream.flush()
-                os.fsync(stream.fileno())
-        # mkdir provides an atomic no-clobber reservation even for an existing empty directory.
-        output.mkdir(mode=0o700)
+        )
+        for filename, contents in files:
+            _write_private(temporary, filename, contents)
+        os.fsync(temporary)
+        os.mkdir(name, mode=0o700, dir_fd=parent)
         try:
-            for path in temporary.iterdir():
-                path.rename(output / path.name)
-            for directory in (output, output.parent):
-                descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+            case = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         except BaseException:
-            shutil.rmtree(output)
+            with suppress(OSError):
+                os.rmdir(name, dir_fd=parent)
             raise
+        os.fchmod(case, 0o700)
+        for filename, _contents in files:
+            os.rename(filename, filename, src_dir_fd=temporary, dst_dir_fd=case)
+        os.fsync(case)
+        os.fsync(parent)
+        temporary_identity = os.fstat(temporary)
+        os.close(temporary)
+        temporary = None
+        if _same_directory(parent, temporary_name, temporary_identity):
+            with suppress(OSError):
+                os.rmdir(temporary_name, dir_fd=parent)
+        return case
+    except BaseException:
+        if case is not None:
+            _drop_directory(parent, name, case)
+        if temporary is not None:
+            _drop_directory(parent, temporary_name, temporary)
+        raise
     finally:
-        shutil.rmtree(temporary)
+        os.close(parent)

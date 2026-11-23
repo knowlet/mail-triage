@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 
 from mail_triage.cli import build_report
@@ -68,7 +69,7 @@ def osint_main(args: argparse.Namespace) -> int:
             )
         )
         apply_osint(report, evidence)
-        write_case(args.out, raw, report)
+        os.close(write_case(args.out, raw, report))
     except ConnectorError as exc:
         print(json.dumps({"error": exc.code}), file=sys.stderr)
         return 2

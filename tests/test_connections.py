@@ -35,6 +35,7 @@ from mail_triage.contract_demo import (
     demo_wrapper,
 )
 from mail_triage.model_adapter import ModelConfig
+from mail_triage.reporting import write_case
 from mail_triage.schemas import Report
 from mail_triage.service_adapters import AssemblylineConfig, SublimeAdapter, SublimeConfig
 from mail_triage.transport import ConnectorError, EndpointPolicy
@@ -996,3 +997,119 @@ def test_submission_writer_uses_the_reader_ceiling(
     assert output.is_dir()
     assert not (output / "assemblyline-submission.json").exists()
     assert list(output.glob("assemblyline-readback-*.json")) == []
+
+
+def test_ingest_keeps_writes_on_the_created_directory_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "case"
+    held = tmp_path / "held"
+
+    def swap_after_create(path: Path, raw: bytes, report: Report) -> int:
+        descriptor = write_case(path, raw, report)
+        os.rename(path, held)
+        path.mkdir()
+        return descriptor
+
+    monkeypatch.setattr("mail_triage.connections.write_case", swap_after_create)
+    execute(output)
+    assert (held / "wrapper.eml").is_file()
+    assert (held / "original.eml").is_file()
+    assert (held / "connectors.json").is_file()
+    assert list(output.iterdir()) == []
+
+
+def test_publish_leaves_snapshot_unchanged_when_html_is_a_directory(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    execute(case)
+    before_report = (case / "report.json").read_bytes()
+    before_connectors = (case / "connectors.json").read_bytes()
+    histories = sorted(case.glob("assemblyline-readback-*.json"))
+    (case / "report.html").unlink()
+    (case / "report.html").mkdir()
+    with pytest.raises(IsADirectoryError):
+        asyncio.run(
+            resume_assemblyline_case(
+                polling_settings(max_polls=1),
+                credentials(),
+                case=case,
+                inner=demo_transport(FIXTURE.read_bytes(), []),
+            )
+        )
+    assert (case / "report.json").read_bytes() == before_report
+    assert (case / "connectors.json").read_bytes() == before_connectors
+    assert sorted(case.glob("assemblyline-readback-*.json")) == histories
+    assert not (case / "assemblyline-analysis.json").exists()
+    assert (case / "report.html").is_dir()
+
+
+def test_sigint_during_model_review_is_not_a_completed_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from mail_triage import assemblyline_results, model_adapter, service_adapters
+    from mail_triage.transport import build_client as real_build_client
+
+    config = tmp_path / "config.json"
+    config.write_text(polling_settings().model_dump_json())
+    output = tmp_path / "case"
+    started = threading.Event()
+    release = threading.Event()
+    demo = demo_transport(FIXTURE.read_bytes(), [])
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            started.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+        return await demo.handle_async_request(request)
+
+    def build_client(
+        policy: EndpointPolicy,
+        routes: set[tuple[str, str]],
+        inner: httpx.AsyncBaseTransport | None = None,
+    ) -> httpx.AsyncClient:
+        return real_build_client(policy, routes, inner or httpx.MockTransport(handler))
+
+    for module in (graph_ingest, assemblyline_results, service_adapters, model_adapter):
+        monkeypatch.setattr(module, "build_client", build_client)
+
+    def interrupt() -> None:
+        assert started.wait(timeout=5)
+        os.kill(os.getpid(), signal.SIGINT)
+        release.set()
+
+    threading.Thread(target=interrupt, daemon=True).start()
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "graph_token": DEMO_TOKEN,
+                    "assemblyline_key": DEMO_TOKEN,
+                    "sublime_key": DEMO_TOKEN,
+                    "model_key": DEMO_TOKEN,
+                }
+            )
+        ),
+    )
+    code = main(
+        [
+            "graph-ingest",
+            "--config",
+            str(config),
+            "--message-id",
+            DEMO_MESSAGE_ID,
+            "--attachment-id",
+            DEMO_ATTACHMENT_ID,
+            "--out",
+            str(output),
+            "--allow-egress",
+            "--secrets-stdin",
+        ]
+    )
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert code == 130
+    assert summary["cancelled"] is True
+    assert summary["status"] != "COMPLETED"
+    assert summary["pydantic_ai"] == "NOT_RUN"
