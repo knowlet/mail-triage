@@ -54,26 +54,46 @@ class _BoundedParser(BytesFeedParser):
         super()._parse_headers(lines)  # type: ignore[misc]
 
 
+def _read_opened(fd: int, limits: Limits) -> bytes:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise IngestError("EML input must be a regular file.")
+    if info.st_size > limits.max_raw_bytes:
+        raise ResourceLimitError("EML input exceeds max_raw_bytes.")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, min(64 * 1024, limits.max_raw_bytes + 1 - total))
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > limits.max_raw_bytes:
+            raise ResourceLimitError("EML input exceeds max_raw_bytes.")
+
+
 def read_eml(path: Path, limits: Limits) -> bytes:
     """Read only a regular, non-symlink final path, without blocking on a FIFO."""
+    return _read_directory_file(path, limits, dir_fd=None)
+
+
+def read_in_directory(dir_fd: int, name: str, limits: Limits) -> bytes:
+    """Read one regular file relative to an already-open directory fd.
+
+    The name is a single path component. O_NOFOLLOW applies to that component,
+    so a symlink planted inside the directory is not followed.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", name):
+        raise IngestError("EML input must be a regular file.")
+    return _read_directory_file(name, limits, dir_fd=dir_fd)
+
+
+def _read_directory_file(path: Path | str, limits: Limits, *, dir_fd: int | None) -> bytes:
     fd: int | None = None
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise IngestError("EML input must be a regular file.")
-        if info.st_size > limits.max_raw_bytes:
-            raise ResourceLimitError("EML input exceeds max_raw_bytes.")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, min(64 * 1024, limits.max_raw_bytes + 1 - total))
-            if not chunk:
-                return b"".join(chunks)
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > limits.max_raw_bytes:
-                raise ResourceLimitError("EML input exceeds max_raw_bytes.")
+        fd = os.open(path, flags) if dir_fd is None else os.open(path, flags, dir_fd=dir_fd)
+        return _read_opened(fd, limits)
     except OSError as exc:
         raise IngestError(
             f"Cannot read EML as a regular non-symlink file ({exc.strerror})."

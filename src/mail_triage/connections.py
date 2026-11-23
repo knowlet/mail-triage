@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import fcntl
 import hashlib
 import json
 import os
+import re
+import stat
 import tempfile
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -17,14 +20,15 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from mail_triage import reporting
 from mail_triage.assemblyline_results import PollingReport, poll_submission
 from mail_triage.cli import build_report
 from mail_triage.graph_ingest import GraphAdapter, GraphAttachmentMetadata, GraphBundle, GraphConfig
-from mail_triage.ingest import read_eml
+from mail_triage.ingest import IngestError, ResourceLimitError, read_in_directory
 from mail_triage.model_adapter import ModelConfig, configured_review
 from mail_triage.model_workflow import ModelReview
-from mail_triage.reporting import read_report, render_html, report_json_bytes, write_case
-from mail_triage.schemas import Check, Limits
+from mail_triage.reporting import ReportLimitError, render_html, report_json_bytes, write_case
+from mail_triage.schemas import Check, Limits, Report
 from mail_triage.service_adapters import (
     AssemblylineAdapter,
     AssemblylineConfig,
@@ -122,6 +126,101 @@ def _save(path: Path, contents: bytes, *, replace: bool = False) -> None:
         temporary.unlink(missing_ok=True)
 
 
+# Readers of these case files use these ceilings. Writers must refuse anything larger.
+MAX_SUBMISSION_BYTES = 64 * 1024
+MAX_CONNECTORS_BYTES = 1024 * 1024
+_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
+_CASE_LOCK: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "mail_triage_case_lock", default=None
+)
+_LOCK_POLL_SECONDS = 0.01
+
+
+def _check_name(name: str) -> None:
+    if _FILE_NAME.fullmatch(name) is None:
+        raise ConnectorError("case_rejected")
+
+
+def _write_all(descriptor: int, contents: bytes) -> None:
+    view = memoryview(contents)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError(0, "incomplete case write")
+        view = view[written:]
+
+
+def _limited(contents: bytes, limit: int, code: str) -> bytes:
+    if len(contents) > limit:
+        raise ConnectorError(code)
+    return contents
+
+
+def _model_bytes(model: BaseModel, limit: int, code: str) -> bytes:
+    return _limited((model.model_dump_json(indent=2) + "\n").encode(), limit, code)
+
+
+def _create_temp(directory: int, contents: bytes) -> str:
+    name = f".update-{uuid4().hex}"
+    descriptor = os.open(
+        name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory
+    )
+    try:
+        _write_all(descriptor, contents)
+        os.fsync(descriptor)
+    except BaseException:
+        os.close(descriptor)
+        with suppress(OSError):
+            os.unlink(name, dir_fd=directory)
+        raise
+    os.close(descriptor)
+    return name
+
+
+def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
+    """Stage every file, then publish those names through this directory fd only."""
+    staged: list[tuple[str, str]] = []
+    try:
+        for name, contents in files:
+            _check_name(name)
+            staged.append((_create_temp(directory, contents), name))
+        for temporary, name in staged:
+            os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+        staged.clear()
+    finally:
+        for temporary, _name in staged:
+            with suppress(OSError):
+                os.unlink(temporary, dir_fd=directory)
+
+
+def _read_if_present(directory: int, name: str, limit: int) -> bytes | None:
+    try:
+        return read_in_directory(directory, name, Limits(max_raw_bytes=limit))
+    except IngestError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            return None
+        raise
+
+
+def _read_case_report(directory: int) -> Report:
+    try:
+        raw = read_in_directory(
+            directory, "report.json", Limits(max_raw_bytes=reporting.MAX_REPORT_BYTES)
+        )
+    except ResourceLimitError:
+        raise ReportLimitError("Report JSON exceeds the shared read/write limit.") from None
+    return Report.model_validate_json(raw)
+
+
+def _analysis_files(analysis: PollingReport) -> list[tuple[str, bytes]]:
+    contents = (analysis.model_dump_json(indent=2) + "\n").encode()
+    return [
+        (f"assemblyline-readback-{uuid4().hex}.json", contents),
+        ("assemblyline-analysis.json", contents),
+    ]
+
+
 def _source(bundle: GraphBundle, mock: bool) -> GraphSource:
     return GraphSource(
         execution_mode="MOCK" if mock else "CONFIGURED",
@@ -188,52 +287,83 @@ def _run_status(
     return "COMPLETED"
 
 
-@asynccontextmanager
-async def _serialize_case_readback(case: Path) -> AsyncIterator[None]:
-    """Hold the case directory so concurrent readbacks cannot mix its snapshot.
-
-    flock is on this open file description, so threads and processes that open
-    the same directory block each other. The lock covers the read-modify-write
-    of the shared report, connectors file, and latest analysis snapshot.
-    """
-
-    def acquire() -> int:
-        descriptor = os.open(case, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            while True:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX)
-                    return descriptor
-                except InterruptedError:
-                    continue
-        except BaseException:
-            os.close(descriptor)
-            raise
-
-    def release(descriptor: int) -> None:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-        finally:
-            os.close(descriptor)
-
-    pending = asyncio.create_task(asyncio.to_thread(acquire))
+def _try_lock(descriptor: int) -> bool:
     try:
-        descriptor = await asyncio.shield(pending)
-    except asyncio.CancelledError:
-        descriptor = await pending
-        await asyncio.shield(asyncio.to_thread(release, descriptor))
-        raise
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, InterruptedError):
+        return False
+    return True
+
+
+def _release_directory(descriptor: int) -> None:
     try:
-        yield
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
     finally:
-        await asyncio.shield(asyncio.to_thread(release, descriptor))
+        os.close(descriptor)
 
 
-def _persist_analysis(case: Path, analysis: PollingReport) -> None:
-    contents = (analysis.model_dump_json(indent=2) + "\n").encode()
-    # Each explicit readback retains its provenance; latest is a convenient atomic snapshot.
-    _save(case / f"assemblyline-readback-{uuid4().hex}.json", contents)
-    _save(case / "assemblyline-analysis.json", contents, replace=True)
+def _open_directory(case: Path) -> int:
+    try:
+        descriptor = os.open(case, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise ConnectorError("case_rejected") from exc
+    try:
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise ConnectorError("case_rejected")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+async def _open_case(case: Path) -> int:
+    pending = asyncio.create_task(asyncio.to_thread(_open_directory, case))
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        try:
+            descriptor = await asyncio.shield(pending)
+        except BaseException:
+            raise asyncio.CancelledError from None
+        os.close(descriptor)
+        raise
+
+
+async def _acquire_case(case: Path, cancel: asyncio.Event | None) -> int:
+    descriptor = await _open_case(case)
+    try:
+        while True:
+            if _try_lock(descriptor):
+                return descriptor
+            # Someone else holds the directory. A cancel event must not sit inside
+            # a blocking flock until that owner finishes.
+            if cancel is not None and cancel.is_set():
+                raise ConnectorError("cancelled")
+            await asyncio.sleep(_LOCK_POLL_SECONDS)
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+@asynccontextmanager
+async def _case_directory(case: Path, cancel: asyncio.Event | None = None) -> AsyncIterator[int]:
+    """Own the case directory inode for one read-modify-write.
+
+    The flock and every later open, rename, and fsync use this file descriptor.
+    Replacing the case path does not retarget the snapshot. The same task can
+    enter again, which is how ingest calls readback without a second flock.
+    """
+    held = _CASE_LOCK.get()
+    if held is not None:
+        yield held
+        return
+    descriptor = await _acquire_case(case, cancel)
+    token = _CASE_LOCK.set(descriptor)
+    try:
+        yield descriptor
+    finally:
+        _CASE_LOCK.reset(token)
+        _release_directory(descriptor)
 
 
 async def resume_assemblyline_case(
@@ -255,24 +385,19 @@ async def resume_assemblyline_case(
         raise ConnectorError("assemblyline_polling_not_enabled")
     if credentials.assemblyline_key is None:
         raise ConnectorError("explicit_credentials_required")
-    if case.is_symlink() or not case.is_dir():
-        raise ConnectorError("case_rejected")
-    async with _serialize_case_readback(case):
-        if case.is_symlink() or not case.is_dir():
-            raise ConnectorError("case_rejected")
+    async with _case_directory(case, cancel) as directory:
         try:
             saved = SavedAssemblylineSubmission.model_validate_json(
-                read_eml(case / "assemblyline-submission.json", Limits(max_raw_bytes=64 * 1024))
-            )
-            original = read_eml(case / "original.eml", settings.graph.limits)
-            report = read_report(case / "report.json")
-            run = (
-                ConnectorRun.model_validate_json(
-                    read_eml(case / "connectors.json", Limits(max_raw_bytes=1024 * 1024))
+                read_in_directory(
+                    directory,
+                    "assemblyline-submission.json",
+                    Limits(max_raw_bytes=MAX_SUBMISSION_BYTES),
                 )
-                if (case / "connectors.json").exists()
-                else None
             )
+            original = read_in_directory(directory, "original.eml", settings.graph.limits)
+            report = _read_case_report(directory)
+            connectors = _read_if_present(directory, "connectors.json", MAX_CONNECTORS_BYTES)
+            run = ConnectorRun.model_validate_json(connectors) if connectors is not None else None
         except (ValueError, RecursionError):
             raise ConnectorError("saved_case_rejected") from None
         receipt = saved.receipt
@@ -304,18 +429,20 @@ async def resume_assemblyline_case(
         if run is not None:
             run.assemblyline_analysis = analysis
             run.status = _run_status(receipt, run.sublime, run.model, analysis)
-        # Reject an unreadable report before replacing any snapshot file.
+        # Reject an unreadable or oversized snapshot before replacing any file.
         report_bytes = report_json_bytes(report)
         html_bytes = render_html(report).encode()
-        _persist_analysis(case, analysis)
+        files = _analysis_files(analysis)
         if run is not None:
-            _save(
-                case / "connectors.json",
-                (run.model_dump_json(indent=2) + "\n").encode(),
-                replace=True,
+            files.append(
+                (
+                    "connectors.json",
+                    _model_bytes(run, MAX_CONNECTORS_BYTES, "connectors_too_large"),
+                )
             )
-        _save(case / "report.json", report_bytes, replace=True)
-        _save(case / "report.html", html_bytes, replace=True)
+        files.append(("report.json", report_bytes))
+        files.append(("report.html", html_bytes))
+        _publish(directory, files)
         return analysis
 
 
@@ -391,81 +518,108 @@ async def ingest_graph_case(
     ]
     # Preserve bytes before any POST. A later timeout leaves the case and intent records intact.
     write_case(output, bundle.original, report)
-    _save(output / "wrapper.eml", bundle.wrapper)
-    _save(output / "graph-provenance.json", (source.model_dump_json(indent=2) + "\n").encode())
-    if cancel is not None and cancel.is_set():
-        raise ConnectorError("cancelled")
-    claims = SubmissionClaims(output / "submissions")
-    assemblyline = await AssemblylineAdapter(settings.assemblyline, inner=inner).analyze(
-        bundle.original, credential=credentials.assemblyline_key or SecretStr(""), claims=claims
-    )
-    analysis: PollingReport | None = None
-    if assemblyline.status == "OBSERVED" and assemblyline.external_id is not None:
-        saved = SavedAssemblylineSubmission(
-            execution_mode=mode,
-            endpoint_policy_sha256=_endpoint_identity(settings.assemblyline),
-            receipt=assemblyline,
-        )
-        # A durable SID must exist before any polling await or cancellation can occur.
-        _save(
-            output / "assemblyline-submission.json",
-            (saved.model_dump_json(indent=2) + "\n").encode(),
-        )
-        report.reputation.assemblyline = _analysis_check(assemblyline, None)
-        _save(output / "report.json", report_json_bytes(report), replace=True)
-        _save(output / "report.html", render_html(report).encode(), replace=True)
-        analysis = (
-            await resume_assemblyline_case(
-                settings,
-                credentials,
-                case=output,
-                allow_egress=allow_egress,
-                inner=inner,
-                cancel=cancel,
-            )
-            if settings.assemblyline.polling.enabled
-            else None
-        )
-    if (analysis is not None and analysis.status == "CANCELLED") or (
-        cancel is not None and cancel.is_set()
-    ):
-        sublime = ConnectorResult(
-            status="NOT_RUN", service="sublime", reason="cancelled_before_dispatch"
-        )
-        model = ModelReview(status="NOT_RUN", reason="Skipped after cancellation.")
-    else:
-        sublime = await SublimeAdapter(settings.sublime, inner=inner).analyze(
-            bundle.original, credential=credentials.sublime_key or SecretStr(""), claims=claims
+    async with _case_directory(output, cancel) as directory:
+        _publish(
+            directory,
+            [
+                ("wrapper.eml", bundle.wrapper),
+                (
+                    "graph-provenance.json",
+                    (source.model_dump_json(indent=2) + "\n").encode(),
+                ),
+            ],
         )
         if cancel is not None and cancel.is_set():
+            raise ConnectorError("cancelled")
+        claims = SubmissionClaims(output / "submissions", parent_fd=directory)
+        assemblyline = await AssemblylineAdapter(settings.assemblyline, inner=inner).analyze(
+            bundle.original, credential=credentials.assemblyline_key or SecretStr(""), claims=claims
+        )
+        analysis: PollingReport | None = None
+        if assemblyline.status == "OBSERVED" and assemblyline.external_id is not None:
+            saved = SavedAssemblylineSubmission(
+                execution_mode=mode,
+                endpoint_policy_sha256=_endpoint_identity(settings.assemblyline),
+                receipt=assemblyline,
+            )
+            # A durable SID must exist before any polling await or cancellation can occur.
+            _publish(
+                directory,
+                [
+                    (
+                        "assemblyline-submission.json",
+                        _model_bytes(saved, MAX_SUBMISSION_BYTES, "submission_too_large"),
+                    )
+                ],
+            )
+            report.reputation.assemblyline = _analysis_check(assemblyline, None)
+            _publish(
+                directory,
+                [
+                    ("report.json", report_json_bytes(report)),
+                    ("report.html", render_html(report).encode()),
+                ],
+            )
+            analysis = (
+                await resume_assemblyline_case(
+                    settings,
+                    credentials,
+                    case=output,
+                    allow_egress=allow_egress,
+                    inner=inner,
+                    cancel=cancel,
+                )
+                if settings.assemblyline.polling.enabled
+                else None
+            )
+        if (analysis is not None and analysis.status == "CANCELLED") or (
+            cancel is not None and cancel.is_set()
+        ):
+            sublime = ConnectorResult(
+                status="NOT_RUN", service="sublime", reason="cancelled_before_dispatch"
+            )
             model = ModelReview(status="NOT_RUN", reason="Skipped after cancellation.")
         else:
-            model = await configured_review(
-                settings.model,
-                subject=report.message.subject,
-                body_text="\n".join(segment.text for segment in report.message.text_segments),
-                findings=report.content.findings,
-                credential=credentials.model_key,
-                inner=inner,
+            sublime = await SublimeAdapter(settings.sublime, inner=inner).analyze(
+                bundle.original, credential=credentials.sublime_key or SecretStr(""), claims=claims
             )
-    report.reputation.assemblyline = _analysis_check(assemblyline, analysis)
-    report.reputation.sublime = Check(status=sublime.status, reason=sublime.reason)
-    report.model_stages["pydantic_ai"] = Check(
-        status=model.status,
-        reason=model.reason,
-        observations=[f"Backend: {model.backend_kind}", *model.input_warnings]
-        + ([model.opinion.model_dump_json()] if model.opinion else []),
-    )
-    run = ConnectorRun(
-        execution_mode=mode,
-        status=_run_status(assemblyline, sublime, model, analysis),
-        graph=source,
-        assemblyline=assemblyline,
-        sublime=sublime,
-        model=model,
-        assemblyline_analysis=analysis,
-    )
-    _save(output / "connectors.json", (run.model_dump_json(indent=2) + "\n").encode())
-    _save(output / "report.json", report_json_bytes(report), replace=True)
-    _save(output / "report.html", render_html(report).encode(), replace=True)
-    return run
+            if cancel is not None and cancel.is_set():
+                model = ModelReview(status="NOT_RUN", reason="Skipped after cancellation.")
+            else:
+                model = await configured_review(
+                    settings.model,
+                    subject=report.message.subject,
+                    body_text="\n".join(segment.text for segment in report.message.text_segments),
+                    findings=report.content.findings,
+                    credential=credentials.model_key,
+                    inner=inner,
+                )
+        report.reputation.assemblyline = _analysis_check(assemblyline, analysis)
+        report.reputation.sublime = Check(status=sublime.status, reason=sublime.reason)
+        report.model_stages["pydantic_ai"] = Check(
+            status=model.status,
+            reason=model.reason,
+            observations=[f"Backend: {model.backend_kind}", *model.input_warnings]
+            + ([model.opinion.model_dump_json()] if model.opinion else []),
+        )
+        run = ConnectorRun(
+            execution_mode=mode,
+            status=_run_status(assemblyline, sublime, model, analysis),
+            graph=source,
+            assemblyline=assemblyline,
+            sublime=sublime,
+            model=model,
+            assemblyline_analysis=analysis,
+        )
+        connector_bytes = _model_bytes(run, MAX_CONNECTORS_BYTES, "connectors_too_large")
+        report_bytes = report_json_bytes(report)
+        html_bytes = render_html(report).encode()
+        _publish(
+            directory,
+            [
+                ("connectors.json", connector_bytes),
+                ("report.json", report_bytes),
+                ("report.html", html_bytes),
+            ],
+        )
+        return run

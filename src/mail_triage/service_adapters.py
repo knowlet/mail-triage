@@ -110,8 +110,10 @@ class SubmissionClaims:
     identifiers and time, never credentials, rule source or email bytes.
     """
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, *, parent_fd: int | None = None) -> None:
         self.directory = directory
+        # When set, this is the caller's locked case directory. It is not closed here.
+        self._parent_fd = parent_fd
 
     def reserve(
         self, *, service: Service, endpoint: EndpointPolicy, input_sha256: str, rules: object
@@ -130,11 +132,15 @@ class SubmissionClaims:
         record = _canonical(
             {"schema_version": "1.0", **identity, "created_at": datetime.now(UTC).isoformat()}
         )
-        parent_fd: int | None = None
+        parent_fd = self._parent_fd
+        owns_parent = parent_fd is None
         directory_fd: int | None = None
         file_fd: int | None = None
         try:
-            parent_fd = os.open(self.directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            if parent_fd is None:
+                parent_fd = os.open(
+                    self.directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                )
             with suppress(FileExistsError):
                 os.mkdir(self.directory.name, mode=0o700, dir_fd=parent_fd)
             directory_fd = os.open(
@@ -169,7 +175,7 @@ class SubmissionClaims:
                 os.close(file_fd)
             if directory_fd is not None:
                 os.close(directory_fd)
-            if parent_fd is not None:
+            if owns_parent and parent_fd is not None:
                 os.close(parent_fd)
 
 
