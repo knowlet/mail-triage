@@ -1,8 +1,12 @@
 """Real offline end-to-end tests, with authored message data and no model mocks."""
 
+import ctypes
+import errno
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -192,6 +196,46 @@ def test_reader_rejects_the_same_oversize_budget(
         read_report(path)
 
 
+def test_importing_reporting_does_not_require_renameat2() -> None:
+    script = """
+import ctypes
+
+class Missing:
+    def __getattr__(self, name):
+        raise AttributeError(name)
+
+ctypes.CDLL = lambda *args, **kwargs: Missing()
+import mail_triage.reporting
+import mail_triage.cli
+print("imported")
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "PYTHONPATH": "src", "PYDANTIC_AI_NO_BANNER": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "imported" in completed.stdout
+
+
+def test_write_case_reports_a_controlled_error_without_renameat2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mail_triage import reporting
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: object())
+    monkeypatch.setattr(reporting, "_RENAMEAT2", None)
+    raw = FIXTURE.read_bytes()
+    report = build_report(raw, "synthetic.eml")
+    with pytest.raises(OSError) as caught:
+        write_case(tmp_path / "case", raw, report)
+    assert caught.value.errno == errno.ENOTSUP
+    assert not (tmp_path / "case").exists()
+
+
 def test_report_within_the_shared_budget_round_trips(tmp_path: Path) -> None:
     raw = FIXTURE.read_bytes()
     report = build_report(raw, "synthetic.eml")
@@ -211,7 +255,6 @@ def test_swapped_case_directory_is_not_published_into(
     victim.mkdir()
     os.chmod(victim, 0o755)
     (victim / "keep-me").write_bytes(b"safe")
-    victim_inode = victim.stat().st_ino
     output = parent / "case"
     raw = FIXTURE.read_bytes()
     report = build_report(raw, "synthetic.eml")
@@ -222,19 +265,57 @@ def test_swapped_case_directory_is_not_published_into(
         path: str | os.PathLike[str], mode: int = 0o777, *, dir_fd: int | None = None
     ) -> None:
         real_mkdir(path, mode, dir_fd=dir_fd)
-        # The vulnerable window is the final name existing before it is opened.
+        # Swap whatever directory was just created under this name before it is opened.
         if dir_fd is not None and os.fsdecode(path) == output.name:
-            real_rename(path, "aside", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            real_rename("victim", path, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            directory = Path(f"/proc/self/fd/{dir_fd}")
+            real_rename(directory / os.fsdecode(path), parent / "aside")
+            real_rename(victim, directory / os.fsdecode(path))
 
     monkeypatch.setattr(os, "mkdir", mkdir)
-    descriptor = write_case(output, raw, report)
-    try:
-        assert os.fstat(descriptor).st_ino != victim_inode
-    finally:
-        os.close(descriptor)
-    assert (victim / "keep-me").read_bytes() == b"safe"
-    assert victim.stat().st_mode & 0o777 == 0o755
-    assert victim.stat().st_ino == victim_inode
-    assert (output / "original.eml").read_bytes() == raw
-    assert output.stat().st_ino != victim_inode
+    with pytest.raises(OSError, match="replaced"):
+        write_case(output, raw, report)
+    kept = next(parent.rglob("keep-me"))
+    assert kept.read_bytes() == b"safe"
+    assert kept.parent.stat().st_mode & 0o777 == 0o755
+    assert not (kept.parent / "original.eml").exists()
+    assert not output.exists()
+
+
+def test_publish_does_not_rename_a_staging_directory_swapped_after_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mail_triage import reporting
+
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    victim = parent / "victim"
+    victim.mkdir()
+    os.chmod(victim, 0o755)
+    (victim / "keep-me").write_bytes(b"safe")
+    output = parent / "case"
+    raw = FIXTURE.read_bytes()
+    report = build_report(raw, "synthetic.eml")
+    real_rename = reporting._rename_noreplace
+
+    def rename_after_swap(
+        source_dir: int,
+        source: str,
+        dest_dir: int,
+        dest: str,
+        *,
+        expect: os.stat_result,
+    ) -> None:
+        directory = Path(f"/proc/self/fd/{source_dir}")
+        os.rename(directory / source, parent / "aside-case")
+        os.rename(victim, directory / source)
+        real_rename(source_dir, source, dest_dir, dest, expect=expect)
+
+    monkeypatch.setattr(reporting, "_rename_noreplace", rename_after_swap)
+    with pytest.raises(OSError, match="changed"):
+        write_case(output, raw, report)
+    kept = next(parent.rglob("keep-me"))
+    assert kept.read_bytes() == b"safe"
+    assert kept.parent.stat().st_mode & 0o777 == 0o755
+    assert kept.parent != output
+    assert not output.exists()
+    assert (parent / "aside-case" / "original.eml").read_bytes() == raw

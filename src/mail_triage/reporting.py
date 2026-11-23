@@ -7,6 +7,7 @@ import html
 import json
 import os
 import stat
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
@@ -15,15 +16,7 @@ from mail_triage.ingest import ResourceLimitError, read_eml
 from mail_triage.schemas import Check, Limits, Report
 
 _RENAME_NOREPLACE = 1
-_LIBC = ctypes.CDLL(None, use_errno=True)
-_LIBC.renameat2.argtypes = [
-    ctypes.c_int,
-    ctypes.c_char_p,
-    ctypes.c_int,
-    ctypes.c_char_p,
-    ctypes.c_uint,
-]
-_LIBC.renameat2.restype = ctypes.c_int
+_RENAMEAT2: Callable[..., int] | None = None
 
 # Readers and writers share this budget. A larger file can be stored only if the
 # reader will accept it; 8 MiB is the case-report ceiling.
@@ -224,12 +217,59 @@ def _drop_directory(parent: int, name: str, directory: int) -> None:
             os.rmdir(name, dir_fd=parent)
 
 
-def _rename_noreplace(directory: int, source: str, dest: str) -> None:
-    """Publish ``source`` as ``dest`` without replacing an existing entry."""
-    if _LIBC.renameat2(
-        directory,
+def _load_renameat2() -> Callable[..., int]:
+    """Resolve renameat2 on first use. Import must not require the symbol."""
+    global _RENAMEAT2
+    if _RENAMEAT2 is not None:
+        return _RENAMEAT2
+    function = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if function is None:
+        raise OSError(errno.ENOTSUP, "directory rename without replacement is unavailable")
+    function.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    function.restype = ctypes.c_int
+    loaded: Callable[..., int] = function
+    _RENAMEAT2 = loaded
+    return loaded
+
+
+def _open_verified(parent: int, name: str) -> int:
+    """Open a directory we just created and reject a swapped-in replacement.
+
+    A different real directory can sit at this name before ``open``. It is not
+    chmodded or emptied; only an empty directory that is still this name is kept.
+    """
+    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if not _same_directory(parent, name, os.fstat(descriptor)):
+            raise OSError(errno.ENOENT, "directory was replaced", name)
+        if os.listdir(f"/proc/self/fd/{descriptor}"):
+            raise OSError(errno.ENOTEMPTY, "directory was replaced", name)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _rename_noreplace(
+    source_dir: int, source: str, dest_dir: int, dest: str, *, expect: os.stat_result
+) -> None:
+    """Publish ``source`` into another directory without replacing an existing entry."""
+    current = os.stat(source, dir_fd=source_dir, follow_symlinks=False)
+    if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != (
+        expect.st_dev,
+        expect.st_ino,
+    ):
+        raise OSError(errno.ENOENT, "staging directory changed", source)
+    if _load_renameat2()(
+        source_dir,
         os.fsencode(source),
-        directory,
+        dest_dir,
         os.fsencode(dest),
         _RENAME_NOREPLACE,
     ):
@@ -263,8 +303,11 @@ def write_case(output: Path, raw: bytes, report: Report, *, parent_fd: int | Non
         if parent_fd is None
         else parent_fd
     )
-    staging_name = f".mail-triage-{uuid4().hex}"
-    staging: int | None = None
+    # Other writers can replace names in the output parent. Build the case inside
+    # a private staging directory and publish it with a cross-directory rename.
+    staging_root_name = f".mail-triage-{uuid4().hex}"
+    staging_root: int | None = None
+    case: int | None = None
     published = False
     try:
         try:
@@ -273,27 +316,39 @@ def write_case(output: Path, raw: bytes, report: Report, *, parent_fd: int | Non
             pass
         else:
             raise FileExistsError(name)
-        os.mkdir(staging_name, mode=0o700, dir_fd=parent)
-        staging = os.open(staging_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-        os.fchmod(staging, 0o700)
+        os.mkdir(staging_root_name, mode=0o700, dir_fd=parent)
+        staging_root = _open_verified(parent, staging_root_name)
+        os.fchmod(staging_root, 0o700)
+        os.mkdir(name, mode=0o700, dir_fd=staging_root)
+        case = _open_verified(staging_root, name)
+        os.fchmod(case, 0o700)
         files = (
             ("original.eml", raw),
             ("report.json", payload),
             ("report.html", render_html(report).encode("utf-8")),
         )
         for filename, contents in files:
-            _write_private(staging, filename, contents)
-        os.fsync(staging)
-        _rename_noreplace(parent, staging_name, name)
+            _write_private(case, filename, contents)
+        os.fsync(case)
+        os.fsync(staging_root)
+        _rename_noreplace(staging_root, name, parent, name, expect=os.fstat(case))
         published = True
         os.fsync(parent)
-        return staging
+        return case
     except BaseException:
-        if staging is not None and not published:
-            _drop_directory(parent, staging_name, staging)
-        elif staging is not None:
-            os.close(staging)
+        if case is not None and not published and staging_root is not None:
+            if _same_directory(staging_root, name, os.fstat(case)):
+                _drop_directory(staging_root, name, case)
+            else:
+                os.close(case)
+        elif case is not None:
+            os.close(case)
         raise
     finally:
+        if staging_root is not None:
+            if _same_directory(parent, staging_root_name, os.fstat(staging_root)):
+                with suppress(OSError):
+                    os.rmdir(staging_root_name, dir_fd=parent)
+            os.close(staging_root)
         if owns_parent:
             os.close(parent)

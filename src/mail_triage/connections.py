@@ -245,10 +245,13 @@ def _journal_entries(raw: bytes) -> list[dict[str, object]]:
 
 def _read_small(directory: int, name: str) -> bytes | None:
     try:
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     except FileNotFoundError:
         return None
     try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ConnectorError("case_rejected")
         chunks: list[bytes] = []
         total = 0
         while total <= 64 * 1024:
@@ -301,8 +304,9 @@ def _recover_publish(directory: int) -> None:
 def _write_journal(directory: int, entries: list[dict[str, object]]) -> None:
     payload = json.dumps({"version": 1, "entries": entries}, separators=(",", ":"))
     encoded = (payload + "\n").encode()
+    temporary = f".journal-{uuid4().hex}"
     descriptor = os.open(
-        _PUBLISH_JOURNAL,
+        temporary,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
         0o600,
         dir_fd=directory,
@@ -310,8 +314,13 @@ def _write_journal(directory: int, entries: list[dict[str, object]]) -> None:
     try:
         _write_all(descriptor, encoded)
         os.fsync(descriptor)
-    finally:
+    except BaseException:
         os.close(descriptor)
+        with suppress(OSError):
+            os.unlink(temporary, dir_fd=directory)
+        raise
+    os.close(descriptor)
+    os.rename(temporary, _PUBLISH_JOURNAL, src_dir_fd=directory, dst_dir_fd=directory)
     os.fsync(directory)
 
 
@@ -361,14 +370,16 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
         _recover_publish(directory)
         raise
     else:
+        # The new snapshot is already synced. Drop the journal and make that
+        # drop durable before deleting any backup, so a crash cannot restore
+        # one file and leave another on the new generation.
+        os.unlink(_PUBLISH_JOURNAL, dir_fd=directory)
+        os.fsync(directory)
         for entry in entries:
             saved_backup = entry["backup"]
             if isinstance(saved_backup, str):
-                with suppress(OSError):
+                with suppress(FileNotFoundError):
                     os.unlink(saved_backup, dir_fd=directory)
-        with suppress(FileNotFoundError):
-            os.unlink(_PUBLISH_JOURNAL, dir_fd=directory)
-        os.fsync(directory)
     finally:
         for temporary, _name in staged:
             with suppress(OSError):

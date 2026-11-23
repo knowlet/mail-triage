@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import errno
 import hashlib
 import io
 import json
@@ -1038,6 +1039,148 @@ def test_readback_restores_report_removed_by_an_interrupted_publish(tmp_path: Pa
     )
     assert not (case / "publish-journal.json").exists()
     assert not (case / backup).exists()
+
+
+def _snapshot(directory: int) -> tuple[bytes, bytes]:
+    def slurp(name: str) -> bytes:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            return os.read(descriptor, 8 * 1024 * 1024)
+        finally:
+            os.close(descriptor)
+
+    return slurp("report.json"), slurp("report.html")
+
+
+@pytest.mark.parametrize("interrupt", ["journal", "fsync", "backup"])
+def test_publish_interruption_keeps_report_files_on_one_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: str
+) -> None:
+    from mail_triage import connections
+
+    case = tmp_path / "case"
+    execute(case)
+    original_json = (case / "report.json").read_bytes()
+    original_html = (case / "report.html").read_bytes()
+    real_unlink = os.unlink
+    real_fsync = os.fsync
+    real_recover = connections._recover_publish
+    state: dict[str, object] = {"journal_unlinked": False, "capture": False, "seen": None}
+
+    def unlink(path: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
+        name = os.fsdecode(path)
+        if state["capture"] is False and name == "publish-journal.json" and interrupt == "journal":
+            raise OSError(errno.EIO, "interrupt-journal")
+        if state["capture"] is False and name.startswith(".backup-") and interrupt == "backup":
+            raise OSError(errno.EIO, "interrupt-backup")
+        if dir_fd is None:
+            real_unlink(path)
+        else:
+            real_unlink(path, dir_fd=dir_fd)
+        if name == "publish-journal.json":
+            state["journal_unlinked"] = True
+
+    def fsync(descriptor: int) -> None:
+        real_fsync(descriptor)
+        if state["capture"] is False and state["journal_unlinked"] and interrupt == "fsync":
+            state["journal_unlinked"] = False
+            raise OSError(errno.EIO, "interrupt-fsync")
+
+    def recover(directory: int) -> None:
+        real_recover(directory)
+        if state["capture"] and state["seen"] is None:
+            state["seen"] = _snapshot(directory)
+            raise ConnectorError("stop")
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(connections, "_recover_publish", recover)
+    with pytest.raises(OSError, match="interrupt-"):
+        asyncio.run(
+            resume_assemblyline_case(
+                polling_settings(max_polls=1),
+                credentials(),
+                case=case,
+                inner=demo_transport(FIXTURE.read_bytes(), []),
+            )
+        )
+    state["capture"] = True
+    with pytest.raises(ConnectorError, match="^stop$"):
+        asyncio.run(
+            resume_assemblyline_case(
+                polling_settings(max_polls=1),
+                credentials(),
+                case=case,
+                inner=demo_transport(FIXTURE.read_bytes(), []),
+            )
+        )
+    assert state["seen"] is not None
+    seen_json, seen_html = state["seen"]
+    reason = json.loads(seen_json)["reputation"]["assemblyline"]["reason"]
+    assert reason.encode() in seen_html
+    if interrupt == "journal":
+        assert seen_json == original_json
+        assert seen_html == original_html
+    else:
+        assert seen_json != original_json
+        assert seen_html != original_html
+
+
+def test_partial_journal_write_is_not_left_as_the_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mail_triage import connections
+
+    case = tmp_path / "case"
+    execute(case)
+    before = (case / "report.json").read_bytes()
+    real_write_all = connections._write_all
+
+    def write_all(descriptor: int, contents: bytes) -> None:
+        if contents.startswith(b'{"version":1'):
+            os.write(descriptor, contents[:1])
+            raise OSError(errno.EIO, "short journal")
+        real_write_all(descriptor, contents)
+
+    monkeypatch.setattr(connections, "_write_all", write_all)
+    with pytest.raises(OSError, match="short journal"):
+        asyncio.run(
+            resume_assemblyline_case(
+                polling_settings(max_polls=1),
+                credentials(),
+                case=case,
+                inner=demo_transport(FIXTURE.read_bytes(), []),
+            )
+        )
+    monkeypatch.setattr(connections, "_write_all", real_write_all)
+    assert not (case / "publish-journal.json").exists()
+    assert (case / "report.json").read_bytes() == before
+    asyncio.run(
+        resume_assemblyline_case(
+            polling_settings(max_polls=1),
+            credentials(),
+            case=case,
+            inner=demo_transport(FIXTURE.read_bytes(), []),
+        )
+    )
+    assert (case / "report.json").is_file()
+
+
+def test_fifo_journal_does_not_block_while_the_case_is_locked(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    execute(case)
+    os.mkfifo(case / "publish-journal.json")
+
+    async def attempt() -> None:
+        await resume_assemblyline_case(
+            polling_settings(max_polls=1),
+            credentials(),
+            case=case,
+            inner=demo_transport(FIXTURE.read_bytes(), []),
+        )
+
+    with pytest.raises(ConnectorError, match="^case_rejected$"):
+        asyncio.run(asyncio.wait_for(attempt(), timeout=2))
 
 
 def test_ingest_keeps_writes_on_the_created_directory_inode(
