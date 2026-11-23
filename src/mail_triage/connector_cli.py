@@ -116,10 +116,7 @@ def connector_main(args: argparse.Namespace) -> int:
     if isinstance(result, PollingReport):
         print(result.model_dump_json(indent=2))
         return 130 if result.status == "CANCELLED" else (0 if result.status == "COMPLETED" else 3)
-    cancelled = (
-        result.assemblyline_analysis is not None
-        and result.assemblyline_analysis.status == "CANCELLED"
-    ) or result.model.reason == "Skipped after cancellation."
+    cancelled = result.cancelled
     print(
         json.dumps(
             {

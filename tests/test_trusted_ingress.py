@@ -683,7 +683,9 @@ def test_cli_end_to_end(
         assert (tmp_path / "case/original.eml").read_bytes() == RAW
 
 
-@pytest.mark.parametrize("parent_kind", ["missing", "file", "dangling_symlink"])
+@pytest.mark.parametrize(
+    "parent_kind", ["missing", "file", "dangling_symlink", "directory_symlink"]
+)
 def test_cli_invalid_output_parent_does_not_consume_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -703,6 +705,10 @@ def test_cli_invalid_output_parent_does_not_consume_replay(
         parent.write_bytes(b"preserve-existing-file")
     elif parent_kind == "dangling_symlink":
         parent.symlink_to(tmp_path / "absent-target", target_is_directory=True)
+    elif parent_kind == "directory_symlink":
+        real_parent = tmp_path / "real-output-parent"
+        real_parent.mkdir()
+        parent.symlink_to(real_parent, target_is_directory=True)
     credentials = json.dumps(
         {"keys": [{"issuer_id": "synthetic-gateway", "key_id": "fixture-1", "key_hex": KEY.hex()}]}
     ).encode()

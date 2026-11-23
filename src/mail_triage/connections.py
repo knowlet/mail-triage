@@ -84,6 +84,8 @@ class ConnectorRun(BaseModel):
     sublime: ConnectorResult
     model: ModelReview
     assemblyline_analysis: PollingReport | None = None
+    # Set when local cancellation wins after a stage has already produced a result.
+    cancelled: bool = False
 
 
 class SavedAssemblylineSubmission(BaseModel):
@@ -131,6 +133,9 @@ def _save(path: Path, contents: bytes, *, replace: bool = False) -> None:
 MAX_SUBMISSION_BYTES = 64 * 1024
 MAX_CONNECTORS_BYTES = 1024 * 1024
 _FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
+_BACKUP_NAME = re.compile(r"\.backup-[0-9a-f]{32}")
+_STAGED_NAME = re.compile(r"\.update-[0-9a-f]{32}")
+_PUBLISH_JOURNAL = "publish-journal.json"
 
 
 class _Held(NamedTuple):
@@ -199,16 +204,128 @@ def _entry_kind(directory: int, name: str) -> str:
     return "other"
 
 
-def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
-    """Stage every file, reject unsafe targets, then publish them as one set.
-
-    A directory occupying a target name fails before the first rename. If a
-    later rename fails, new names are removed and previous files are restored.
-    """
-    staged: list[tuple[str, str]] = []
-    created: list[str] = []
-    backups: list[tuple[str, str]] = []
+def _exists(directory: int, name: str) -> bool:
     try:
+        os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _journal_entries(raw: bytes) -> list[dict[str, object]]:
+    value = json.loads(raw)
+    if not isinstance(value, dict) or value.get("version") != 1:
+        raise ConnectorError("case_rejected")
+    entries = value.get("entries")
+    if not isinstance(entries, list):
+        raise ConnectorError("case_rejected")
+    checked: list[dict[str, object]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ConnectorError("case_rejected")
+        name = entry.get("name")
+        backup = entry.get("backup")
+        staged = entry.get("staged")
+        existed = entry.get("existed")
+        if not isinstance(name, str) or _FILE_NAME.fullmatch(name) is None:
+            raise ConnectorError("case_rejected")
+        if backup is not None and (
+            not isinstance(backup, str) or _BACKUP_NAME.fullmatch(backup) is None
+        ):
+            raise ConnectorError("case_rejected")
+        if staged is not None and (
+            not isinstance(staged, str) or _STAGED_NAME.fullmatch(staged) is None
+        ):
+            raise ConnectorError("case_rejected")
+        if not isinstance(existed, bool):
+            raise ConnectorError("case_rejected")
+        checked.append(entry)
+    return checked
+
+
+def _read_small(directory: int, name: str) -> bytes | None:
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+    except FileNotFoundError:
+        return None
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        while total <= 64 * 1024:
+            chunk = os.read(descriptor, 64 * 1024 + 1 - total)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            total += len(chunk)
+        raise ConnectorError("case_rejected")
+    finally:
+        os.close(descriptor)
+
+
+def _recover_publish(directory: int) -> None:
+    """Finish or undo an interrupted snapshot publish before the case is read.
+
+    The journal is written before any live name changes. A kill between those
+    changes leaves the journal, and the next lock holder restores the previous
+    files instead of observing a missing report.
+    """
+    raw = _read_small(directory, _PUBLISH_JOURNAL)
+    if raw is None:
+        return
+    entries = _journal_entries(raw)
+    for entry in reversed(entries):
+        name = str(entry["name"])
+        backup = entry["backup"]
+        staged = entry["staged"]
+        existed = bool(entry["existed"])
+        if existed and isinstance(backup, str) and _exists(directory, backup):
+            if not _exists(directory, name):
+                os.rename(backup, name, src_dir_fd=directory, dst_dir_fd=directory)
+            else:
+                current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                previous = os.stat(backup, dir_fd=directory, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) == (previous.st_dev, previous.st_ino):
+                    os.unlink(backup, dir_fd=directory)
+                else:
+                    os.unlink(name, dir_fd=directory)
+                    os.rename(backup, name, src_dir_fd=directory, dst_dir_fd=directory)
+        elif not existed and _exists(directory, name):
+            os.unlink(name, dir_fd=directory)
+        if isinstance(staged, str) and _exists(directory, staged):
+            os.unlink(staged, dir_fd=directory)
+    with suppress(FileNotFoundError):
+        os.unlink(_PUBLISH_JOURNAL, dir_fd=directory)
+    os.fsync(directory)
+
+
+def _write_journal(directory: int, entries: list[dict[str, object]]) -> None:
+    payload = json.dumps({"version": 1, "entries": entries}, separators=(",", ":"))
+    encoded = (payload + "\n").encode()
+    descriptor = os.open(
+        _PUBLISH_JOURNAL,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=directory,
+    )
+    try:
+        _write_all(descriptor, encoded)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.fsync(directory)
+
+
+def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
+    """Stage every file, record a journal, then replace live names in place.
+
+    Existing files stay linked at their names until ``rename`` puts the new
+    bytes there, so a kill cannot leave ``report.json`` absent. The journal
+    restores the previous generation if that publish did not finish.
+    """
+    _recover_publish(directory)
+    staged: list[tuple[str, str]] = []
+    try:
+        prepared: list[tuple[str, str, bool, str]] = []
         for name, contents in files:
             _check_name(name)
             kind = _entry_kind(directory, name)
@@ -216,31 +333,42 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
                 raise IsADirectoryError(errno.EISDIR, "case snapshot target is a directory", name)
             if kind == "other":
                 raise OSError(errno.EINVAL, "case snapshot target is not a regular file", name)
-            staged.append((_create_temp(directory, contents), name))
-        for temporary, name in staged:
-            if _entry_kind(directory, name) == "absent":
-                os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
-                created.append(name)
-                continue
-            backup = f".backup-{uuid4().hex}"
-            os.rename(name, backup, src_dir_fd=directory, dst_dir_fd=directory)
-            backups.append((backup, name))
+            temporary = _create_temp(directory, contents)
+            staged.append((temporary, name))
+            prepared.append((temporary, name, kind != "absent", f".backup-{uuid4().hex}"))
+        entries: list[dict[str, object]] = [
+            {
+                "name": name,
+                "backup": backup if existed else None,
+                "staged": temporary,
+                "existed": existed,
+            }
+            for temporary, name, existed, backup in prepared
+        ]
+        _write_journal(directory, entries)
+        for temporary, name, existed, backup in prepared:
+            if existed:
+                os.link(
+                    name,
+                    backup,
+                    src_dir_fd=directory,
+                    dst_dir_fd=directory,
+                    follow_symlinks=False,
+                )
             os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
         os.fsync(directory)
     except BaseException:
-        for name in reversed(created):
-            with suppress(OSError):
-                os.unlink(name, dir_fd=directory)
-        for backup, name in reversed(backups):
-            with suppress(OSError):
-                os.unlink(name, dir_fd=directory)
-            with suppress(OSError):
-                os.rename(backup, name, src_dir_fd=directory, dst_dir_fd=directory)
+        _recover_publish(directory)
         raise
     else:
-        for backup, _name in backups:
-            with suppress(OSError):
-                os.unlink(backup, dir_fd=directory)
+        for entry in entries:
+            saved_backup = entry["backup"]
+            if isinstance(saved_backup, str):
+                with suppress(OSError):
+                    os.unlink(saved_backup, dir_fd=directory)
+        with suppress(FileNotFoundError):
+            os.unlink(_PUBLISH_JOURNAL, dir_fd=directory)
+        os.fsync(directory)
     finally:
         for temporary, _name in staged:
             with suppress(OSError):
@@ -426,6 +554,7 @@ async def _case_directory(
         info = os.fstat(descriptor)
         if not stat.S_ISDIR(info.st_mode) or task is None:
             raise ConnectorError("case_rejected")
+        _recover_publish(descriptor)
         state = _Held(descriptor, task, info.st_dev, info.st_ino)
         token = _CASE_LOCK.set(state)
     except BaseException:
@@ -667,10 +796,6 @@ async def ingest_graph_case(
                     credential=credentials.model_key,
                     inner=inner,
                 )
-                # Polling SIGINT only sets the event. The review may already have
-                # returned; that result is not a completed ingestion.
-                if cancel is not None and cancel.is_set():
-                    model = ModelReview(status="NOT_RUN", reason="Skipped after cancellation.")
         report.reputation.assemblyline = _analysis_check(assemblyline, analysis)
         report.reputation.sublime = Check(status=sublime.status, reason=sublime.reason)
         report.model_stages["pydantic_ai"] = Check(
@@ -679,14 +804,25 @@ async def ingest_graph_case(
             observations=[f"Backend: {model.backend_kind}", *model.input_warnings]
             + ([model.opinion.model_dump_json()] if model.opinion else []),
         )
+        cancelled_run = (analysis is not None and analysis.status == "CANCELLED") or (
+            model.reason == "Skipped after cancellation."
+        )
+        # A review that already returned kept its result above; cancellation is
+        # still a property of the run, not a claim that the model did not run.
+        if cancel is not None and cancel.is_set():
+            cancelled_run = True
+        status = _run_status(assemblyline, sublime, model, analysis)
+        if cancelled_run and status == "COMPLETED":
+            status = "PARTIAL"
         run = ConnectorRun(
             execution_mode=mode,
-            status=_run_status(assemblyline, sublime, model, analysis),
+            status=status,
             graph=source,
             assemblyline=assemblyline,
             sublime=sublime,
             model=model,
             assemblyline_analysis=analysis,
+            cancelled=cancelled_run,
         )
         connector_bytes = _model_bytes(run, MAX_CONNECTORS_BYTES, "connectors_too_large")
         report_bytes = report_json_bytes(report)

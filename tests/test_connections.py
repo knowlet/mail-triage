@@ -999,6 +999,47 @@ def test_submission_writer_uses_the_reader_ceiling(
     assert list(output.glob("assemblyline-readback-*.json")) == []
 
 
+def test_readback_restores_report_removed_by_an_interrupted_publish(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    execute(case)
+    original = (case / "report.json").read_bytes()
+    backup = ".backup-" + "ab" * 16
+    os.rename(case / "report.json", case / backup)
+    (case / "publish-journal.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "name": "report.json",
+                        "backup": backup,
+                        "staged": None,
+                        "existed": True,
+                    }
+                ],
+            }
+        )
+    )
+    assert not (case / "report.json").exists()
+    resumed = asyncio.run(
+        resume_assemblyline_case(
+            polling_settings(max_polls=1),
+            credentials(),
+            case=case,
+            inner=demo_transport(FIXTURE.read_bytes(), []),
+        )
+    )
+    assert resumed.status in {"COMPLETED", "TIMED_OUT", "PARTIAL"}
+    restored = (case / "report.json").read_bytes()
+    assert (
+        original in {restored}
+        or json.loads(restored)["provenance"]["sha256"]
+        == json.loads(original)["provenance"]["sha256"]
+    )
+    assert not (case / "publish-journal.json").exists()
+    assert not (case / backup).exists()
+
+
 def test_ingest_keeps_writes_on_the_created_directory_inode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1112,4 +1153,8 @@ def test_sigint_during_model_review_is_not_a_completed_run(
     assert code == 130
     assert summary["cancelled"] is True
     assert summary["status"] != "COMPLETED"
-    assert summary["pydantic_ai"] == "NOT_RUN"
+    assert summary["pydantic_ai"] == "OBSERVED"
+    saved = json.loads((output / "connectors.json").read_text())
+    assert saved["cancelled"] is True
+    assert saved["model"]["status"] == "OBSERVED"
+    assert saved["model"]["reason"] != "Skipped after cancellation."

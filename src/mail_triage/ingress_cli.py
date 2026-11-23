@@ -35,13 +35,22 @@ def add_ingress_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def ingress_main(args: argparse.Namespace) -> int:
+    output = args.out.absolute()
+    parent: int | None = None
     try:
+        if output.name in {"", ".", ".."} or "/" in output.name:
+            raise ValueError("Case directory name must be a single path component.")
         if args.out.exists() or args.out.is_symlink():
             raise FileExistsError
-        # Reject invalid parents before accepting evidence consumes its durable replay token.
-        # This is a preflight only: later write failures must not roll back consumed tokens.
-        if not args.out.absolute().parent.is_dir():
-            raise NotADirectoryError
+        # A symlinked parent is not a directory for this command. Open it before the
+        # replay token is consumed, then reuse the same descriptor for the case.
+        parent = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.stat(output.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError
         raw = read_eml(args.input, Limits())
         policy = IngressTrustPolicy.model_validate(
             strict_object(read_eml(args.trust_policy, Limits(max_raw_bytes=65536)))
@@ -71,7 +80,7 @@ def ingress_main(args: argparse.Namespace) -> int:
             assessment = assessment.model_copy(update={"reason_code": "evidence_input_unavailable"})
             report.authentication.trusted_ingress = assessment
             report.warnings[-1] = "Trusted ingress evidence input is unavailable or oversized."
-        os.close(write_case(args.out, raw, report))
+        os.close(write_case(args.out, raw, report, parent_fd=parent))
     except FileExistsError:
         print(json.dumps({"error": "output_already_exists"}), file=sys.stderr)
         return 2
@@ -79,6 +88,9 @@ def ingress_main(args: argparse.Namespace) -> int:
         # Never format secret values, input-controlled paths or validation input.
         print(json.dumps({"error": "ingress_input_or_configuration_rejected"}), file=sys.stderr)
         return 2
+    finally:
+        if parent is not None:
+            os.close(parent)
     print(
         json.dumps(
             {

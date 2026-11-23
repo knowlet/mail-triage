@@ -1,5 +1,7 @@
 """Write private local case artifacts without interpreting message markup."""
 
+import ctypes
+import errno
 import hashlib
 import html
 import json
@@ -11,6 +13,17 @@ from uuid import uuid4
 
 from mail_triage.ingest import ResourceLimitError, read_eml
 from mail_triage.schemas import Check, Limits, Report
+
+_RENAME_NOREPLACE = 1
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC.renameat2.argtypes = [
+    ctypes.c_int,
+    ctypes.c_char_p,
+    ctypes.c_int,
+    ctypes.c_char_p,
+    ctypes.c_uint,
+]
+_LIBC.renameat2.restype = ctypes.c_int
 
 # Readers and writers share this budget. A larger file can be stored only if the
 # reader will accept it; 8 MiB is the case-report ceiling.
@@ -211,12 +224,28 @@ def _drop_directory(parent: int, name: str, directory: int) -> None:
             os.rmdir(name, dir_fd=parent)
 
 
-def write_case(output: Path, raw: bytes, report: Report) -> int:
+def _rename_noreplace(directory: int, source: str, dest: str) -> None:
+    """Publish ``source`` as ``dest`` without replacing an existing entry."""
+    if _LIBC.renameat2(
+        directory,
+        os.fsencode(source),
+        directory,
+        os.fsencode(dest),
+        _RENAME_NOREPLACE,
+    ):
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise FileExistsError(error, os.strerror(error), dest)
+        raise OSError(error, os.strerror(error), dest)
+
+
+def write_case(output: Path, raw: bytes, report: Report, *, parent_fd: int | None = None) -> int:
     """Create a private case directory and return its O_RDONLY descriptor.
 
-    The caller closes the descriptor. Files are created through directory fds
-    opened once with O_NOFOLLOW, so replacing the case name cannot redirect the
-    writes or the failure cleanup onto another directory.
+    The caller closes the descriptor. The case is built inside a private staging
+    directory and published with one no-replace rename, so a directory placed at
+    the final name cannot be chmodded, overwritten, or cleaned up. ``parent_fd``
+    is an already-open ``O_DIRECTORY|O_NOFOLLOW`` descriptor and is not closed.
     """
     if report.provenance.sha256 != hashlib.sha256(
         raw
@@ -228,10 +257,15 @@ def write_case(output: Path, raw: bytes, report: Report) -> int:
     name = output.name
     if name in {"", ".", ".."} or "/" in name:
         raise ValueError("Case directory name must be a single path component.")
-    parent = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    temporary_name = f".mail-triage-{uuid4().hex}"
-    temporary: int | None = None
-    case: int | None = None
+    owns_parent = parent_fd is None
+    parent = (
+        os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if parent_fd is None
+        else parent_fd
+    )
+    staging_name = f".mail-triage-{uuid4().hex}"
+    staging: int | None = None
+    published = False
     try:
         try:
             os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -239,42 +273,27 @@ def write_case(output: Path, raw: bytes, report: Report) -> int:
             pass
         else:
             raise FileExistsError(name)
-        os.mkdir(temporary_name, mode=0o700, dir_fd=parent)
-        temporary = os.open(
-            temporary_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
-        )
+        os.mkdir(staging_name, mode=0o700, dir_fd=parent)
+        staging = os.open(staging_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        os.fchmod(staging, 0o700)
         files = (
             ("original.eml", raw),
             ("report.json", payload),
             ("report.html", render_html(report).encode("utf-8")),
         )
         for filename, contents in files:
-            _write_private(temporary, filename, contents)
-        os.fsync(temporary)
-        os.mkdir(name, mode=0o700, dir_fd=parent)
-        try:
-            case = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-        except BaseException:
-            with suppress(OSError):
-                os.rmdir(name, dir_fd=parent)
-            raise
-        os.fchmod(case, 0o700)
-        for filename, _contents in files:
-            os.rename(filename, filename, src_dir_fd=temporary, dst_dir_fd=case)
-        os.fsync(case)
+            _write_private(staging, filename, contents)
+        os.fsync(staging)
+        _rename_noreplace(parent, staging_name, name)
+        published = True
         os.fsync(parent)
-        temporary_identity = os.fstat(temporary)
-        os.close(temporary)
-        temporary = None
-        if _same_directory(parent, temporary_name, temporary_identity):
-            with suppress(OSError):
-                os.rmdir(temporary_name, dir_fd=parent)
-        return case
+        return staging
     except BaseException:
-        if case is not None:
-            _drop_directory(parent, name, case)
-        if temporary is not None:
-            _drop_directory(parent, temporary_name, temporary)
+        if staging is not None and not published:
+            _drop_directory(parent, staging_name, staging)
+        elif staging is not None:
+            os.close(staging)
         raise
     finally:
-        os.close(parent)
+        if owns_parent:
+            os.close(parent)

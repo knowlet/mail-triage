@@ -1,6 +1,5 @@
 """Real offline end-to-end tests, with authored message data and no model mocks."""
 
-import errno
 import hashlib
 import json
 import os
@@ -203,43 +202,39 @@ def test_report_within_the_shared_budget_round_trips(tmp_path: Path) -> None:
     assert loaded.message.subject == report.message.subject
 
 
-def test_replaced_case_directory_is_not_written_or_deleted(
+def test_swapped_case_directory_is_not_published_into(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     parent = tmp_path / "parent"
     parent.mkdir()
     victim = parent / "victim"
     victim.mkdir()
+    os.chmod(victim, 0o755)
     (victim / "keep-me").write_bytes(b"safe")
+    victim_inode = victim.stat().st_ino
     output = parent / "case"
     raw = FIXTURE.read_bytes()
     report = build_report(raw, "synthetic.eml")
+    real_mkdir = os.mkdir
     real_rename = os.rename
-    swapped = False
 
-    def rename(
-        src: str | os.PathLike[str],
-        dst: str | os.PathLike[str],
-        *,
-        src_dir_fd: int | None = None,
-        dst_dir_fd: int | None = None,
+    def mkdir(
+        path: str | os.PathLike[str], mode: int = 0o777, *, dir_fd: int | None = None
     ) -> None:
-        nonlocal swapped
-        if not swapped and Path(dst).name == "original.eml":
-            swapped = True
-            real_rename(output, parent / "held")
-            real_rename(victim, output)
-            if src_dir_fd is None and dst_dir_fd is None:
-                real_rename(src, dst)
-            else:
-                real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
-            raise OSError(errno.EIO, "injected")
-        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        # The vulnerable window is the final name existing before it is opened.
+        if dir_fd is not None and os.fsdecode(path) == output.name:
+            real_rename(path, "aside", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            real_rename("victim", path, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
-    monkeypatch.setattr(os, "rename", rename)
-    with pytest.raises(OSError, match="injected"):
-        write_case(output, raw, report)
-    assert output.is_dir()
-    assert (output / "keep-me").read_bytes() == b"safe"
-    assert not (output / "original.eml").exists()
-    assert not (output / "report.json").exists()
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    descriptor = write_case(output, raw, report)
+    try:
+        assert os.fstat(descriptor).st_ino != victim_inode
+    finally:
+        os.close(descriptor)
+    assert (victim / "keep-me").read_bytes() == b"safe"
+    assert victim.stat().st_mode & 0o777 == 0o755
+    assert victim.stat().st_ino == victim_inode
+    assert (output / "original.eml").read_bytes() == raw
+    assert output.stat().st_ino != victim_inode
