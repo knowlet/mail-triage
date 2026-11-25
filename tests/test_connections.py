@@ -1166,6 +1166,52 @@ def test_partial_journal_write_is_not_left_as_the_journal(
     assert (case / "report.json").is_file()
 
 
+def test_journal_rename_error_removes_unpublished_temporary_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = tmp_path / "case"
+    execute(case)
+    before = (case / "report.json").read_bytes()
+    real_rename = os.rename
+
+    def rename(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        if os.fsdecode(dst) == "publish-journal.json":
+            assert os.fsdecode(src).startswith(".journal-")
+            raise OSError(errno.EIO, "journal rename failed")
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "rename", rename)
+        with pytest.raises(OSError, match="journal rename failed"):
+            asyncio.run(
+                resume_assemblyline_case(
+                    polling_settings(max_polls=1),
+                    credentials(),
+                    case=case,
+                    inner=demo_transport(FIXTURE.read_bytes(), []),
+                )
+            )
+
+    assert (case / "report.json").read_bytes() == before
+    assert not (case / "publish-journal.json").exists()
+    assert not list(case.glob(".journal-*"))
+    asyncio.run(
+        resume_assemblyline_case(
+            polling_settings(max_polls=1),
+            credentials(),
+            case=case,
+            inner=demo_transport(FIXTURE.read_bytes(), []),
+        )
+    )
+    assert (case / "report.json").is_file()
+
+
 def test_fifo_journal_does_not_block_while_the_case_is_locked(tmp_path: Path) -> None:
     case = tmp_path / "case"
     execute(case)

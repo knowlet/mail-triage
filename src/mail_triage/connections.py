@@ -320,7 +320,12 @@ def _write_journal(directory: int, entries: list[dict[str, object]]) -> None:
             os.unlink(temporary, dir_fd=directory)
         raise
     os.close(descriptor)
-    os.rename(temporary, _PUBLISH_JOURNAL, src_dir_fd=directory, dst_dir_fd=directory)
+    try:
+        os.rename(temporary, _PUBLISH_JOURNAL, src_dir_fd=directory, dst_dir_fd=directory)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(temporary, dir_fd=directory)
+        raise
     os.fsync(directory)
 
 
