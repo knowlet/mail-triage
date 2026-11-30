@@ -6,13 +6,14 @@ import hashlib
 import html
 import json
 import os
+import re
 import stat
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
 
-from mail_triage.ingest import ResourceLimitError, read_eml
+from mail_triage.ingest import IngestError, ResourceLimitError, read_eml, read_in_directory
 from mail_triage.schemas import Check, Limits, Report
 
 _RENAME_NOREPLACE = 1
@@ -163,13 +164,50 @@ def report_json_bytes(report: Report) -> bytes:
     return payload
 
 
+_GENERATION_LINK = ".report-current"
+_GENERATION_NAME = re.compile(r"\.report-[0-9a-f]{32}")
+
+
+def read_case_report_file(directory: int, name: str, limit: int) -> bytes:
+    """Read one file from the generation both report names currently reference."""
+    if name not in {"report.json", "report.html"}:
+        raise IngestError("Unsupported report file.")
+    try:
+        target = os.readlink(_GENERATION_LINK, dir_fd=directory)
+    except FileNotFoundError:
+        return read_in_directory(directory, name, Limits(max_raw_bytes=limit))
+    if _GENERATION_NAME.fullmatch(target) is None:
+        raise IngestError("Report generation reference is invalid.")
+    generation = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        return read_in_directory(generation, name, Limits(max_raw_bytes=limit))
+    finally:
+        os.close(generation)
+
+
 def read_report(path: Path) -> Report:
     """Load a case report using the same byte budget as report_json_bytes."""
     try:
-        raw = read_eml(path, Limits(max_raw_bytes=MAX_REPORT_BYTES))
+        if path.name == "report.json":
+            parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                raw = read_case_report_file(parent, "report.json", MAX_REPORT_BYTES)
+            finally:
+                os.close(parent)
+        else:
+            raw = read_eml(path, Limits(max_raw_bytes=MAX_REPORT_BYTES))
     except ResourceLimitError:
         raise ReportLimitError("Report JSON exceeds the shared read/write limit.") from None
     return Report.model_validate_json(raw)
+
+
+def read_report_html(path: Path) -> str:
+    """Load the HTML saved in the same generation as ``read_report``."""
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return read_case_report_file(parent, "report.html", MAX_REPORT_BYTES).decode("utf-8")
+    finally:
+        os.close(parent)
 
 
 def _write_private(directory: int, name: str, contents: bytes) -> None:
@@ -363,6 +401,25 @@ def _rename_noreplace(
         raise OSError(error, os.strerror(error), dest)
 
 
+def output_parent_can_publish(output_parent: int) -> None:
+    """Require search and write access, and a no-replace directory rename."""
+    info = os.fstat(output_parent)
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError(errno.ENOTDIR, "output parent is not a directory")
+    mode = stat.S_IMODE(info.st_mode)
+    euid = os.geteuid()
+    if euid != 0:
+        if info.st_uid == euid:
+            allowed = bool(mode & stat.S_IWUSR and mode & stat.S_IXUSR)
+        elif info.st_gid == os.getegid() or info.st_gid in os.getgroups():
+            allowed = bool(mode & stat.S_IWGRP and mode & stat.S_IXGRP)
+        else:
+            allowed = bool(mode & stat.S_IWOTH and mode & stat.S_IXOTH)
+        if not allowed:
+            raise OSError(errno.EACCES, "output parent is not writable")
+    _load_renameat2()
+
+
 def reserve_staging_directory(output_parent: int) -> tuple[int, bool]:
     """Open the private staging directory for ``output_parent``.
 
@@ -431,13 +488,22 @@ def write_case(
         os.mkdir(name, mode=0o700, dir_fd=staging_root)
         case = _open_created(staging_root, name)
         os.fchmod(case, 0o700)
-        files = (
-            ("original.eml", raw),
-            ("report.json", payload),
-            ("report.html", render_html(report).encode("utf-8")),
-        )
-        for filename, contents in files:
-            _write_private(case, filename, contents)
+        html_bytes = render_html(report).encode("utf-8")
+        generation = f".report-{uuid4().hex}"
+        os.mkdir(generation, mode=0o700, dir_fd=case)
+        generated = _open_created(case, generation)
+        try:
+            os.fchmod(generated, 0o700)
+            _write_private(generated, "report.json", payload)
+            _write_private(generated, "report.html", html_bytes)
+            os.fsync(generated)
+        finally:
+            os.close(generated)
+        _write_private(case, "report-view", (generation + "\n").encode())
+        os.symlink(generation, ".report-current", dir_fd=case)
+        os.symlink(".report-current/report.json", "report.json", dir_fd=case)
+        os.symlink(".report-current/report.html", "report.html", dir_fd=case)
+        _write_private(case, "original.eml", raw)
         os.fsync(case)
         os.fsync(staging_root)
         _rename_noreplace(staging_root, name, parent, name, expect=os.fstat(case))

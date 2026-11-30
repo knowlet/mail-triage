@@ -1078,7 +1078,7 @@ def test_backup_links_are_synced_before_live_replacement(
         dst_dir_fd: int | None = None,
         follow_symlinks: bool = True,
     ) -> None:
-        events.append(("link", os.fsdecode(dst)))
+        events.append(("link", os.fsdecode(src)))
         real_link(
             src,
             dst,
@@ -1115,12 +1115,9 @@ def test_backup_links_are_synced_before_live_replacement(
             inner=demo_transport(FIXTURE.read_bytes(), []),
         )
     )
+    linked = {name for kind, name in events if kind == "link"}
     live = next(
-        index
-        for index, event in enumerate(events)
-        if event[0] == "rename"
-        and not str(event[1]).startswith(".")
-        and event[1] != "publish-journal.json"
+        index for index, event in enumerate(events) if event[0] == "rename" and event[1] in linked
     )
     links = [index for index, event in enumerate(events) if event[0] == "link" and index < live]
     assert links
@@ -1226,12 +1223,14 @@ def test_recovery_renames_backup_over_the_live_report(
         src_dir_fd: int | None = None,
         dst_dir_fd: int | None = None,
     ) -> None:
+        src_name = os.fsdecode(src)
         dst_name = os.fsdecode(dst)
         if dst_name in {"report.json", "report.html"} and dst_dir_fd is not None:
             try:
                 os.stat(dst, dir_fd=dst_dir_fd, follow_symlinks=False)
             except FileNotFoundError:
-                present.append(False)
+                if src_name.startswith(".backup-"):
+                    present.append(False)
             else:
                 present.append(True)
         real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
@@ -1250,6 +1249,55 @@ def test_recovery_renames_backup_over_the_live_report(
     assert present and all(present)
     assert (case / "report.json").is_file()
     assert (case / "report.html").is_file()
+
+
+def test_interrupted_report_pair_stays_one_generation_for_readers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mail_triage.reporting import read_report, read_report_html
+
+    case = tmp_path / "case"
+    execute(case)
+    before = read_report(case / "report.json")
+    saw_json = False
+    real_rename = os.rename
+
+    def rename(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal saw_json
+        destination = os.fsdecode(dst)
+        if destination == "report.json":
+            saw_json = True
+        if destination == "report.html" and saw_json:
+            raise OSError(errno.EIO, "between-reports")
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(os, "rename", rename)
+    try:
+        asyncio.run(
+            resume_assemblyline_case(
+                polling_settings(max_polls=1),
+                credentials(),
+                case=case,
+                inner=demo_transport(FIXTURE.read_bytes(), []),
+            )
+        )
+    except OSError as exc:
+        if exc.errno != errno.EIO:
+            raise
+    report = read_report(case / "report.json")
+    html = read_report_html(case / "report.json")
+    opened = (case / "report.html").read_text()
+    assert report.reputation.assemblyline.reason in html
+    assert report.reputation.assemblyline.reason in opened
+    assert html == opened
+    if report.provenance.sha256 == before.provenance.sha256:
+        assert report.reputation.assemblyline.reason == before.reputation.assemblyline.reason
 
 
 def test_readback_does_not_delete_backups_outside_a_case(tmp_path: Path) -> None:
@@ -1336,14 +1384,13 @@ def test_readback_keeps_a_cancelled_successful_review_partial(
 
 
 def _snapshot(directory: int) -> tuple[bytes, bytes]:
-    def slurp(name: str) -> bytes:
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
-        try:
-            return os.read(descriptor, 8 * 1024 * 1024)
-        finally:
-            os.close(descriptor)
+    from mail_triage.reporting import read_case_report_file
 
-    return slurp("report.json"), slurp("report.html")
+    limit = 8 * 1024 * 1024
+    return (
+        read_case_report_file(directory, "report.json", limit),
+        read_case_report_file(directory, "report.html", limit),
+    )
 
 
 @pytest.mark.parametrize("interrupt", ["journal", "fsync", "backup"])

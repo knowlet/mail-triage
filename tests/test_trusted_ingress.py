@@ -7,6 +7,7 @@ import hmac
 import io
 import json
 import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -199,7 +200,12 @@ def test_signed_spf_pass_and_untrusted_header_isolation(tmp_path: Path) -> None:
     os.close(write_case(out, RAW, report))
     assert (out / "original.eml").read_bytes() == RAW
     assert (out.stat().st_mode & 0o777) == 0o700
-    assert all((p.stat().st_mode & 0o777) == 0o600 for p in out.iterdir())
+    for path in out.iterdir():
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            continue
+        expect = 0o700 if stat.S_ISDIR(mode) else 0o600
+        assert stat.S_IMODE(mode) == expect
     loaded = Report.model_validate_json((out / "report.json").read_bytes())
     assert loaded.authentication.trusted_ingress == trusted
 
@@ -241,6 +247,15 @@ def test_missing_and_graph_origin_do_not_promote_headers(tmp_path: Path) -> None
 )
 def test_alignment_domain_rules(domain: str, author: str, mode: str, result: str) -> None:
     assert domain_alignment(domain, author, mode) == result
+
+
+def test_two_trailing_dots_do_not_pass_relaxed_alignment() -> None:
+    with pytest.raises(EvidenceRejected, match="invalid_domain"):
+        normalize_domain("example.com..")
+    with pytest.raises(EvidenceRejected, match="invalid_domain"):
+        domain_alignment("example.com..", "example.com", "r")
+    assert normalize_domain("example.com.") == "example.com"
+    assert domain_alignment("example.com.", "example.com", "r") == "PASS"
 
 
 @pytest.mark.parametrize(
@@ -678,6 +693,51 @@ def test_cli_end_to_end(
         if exit_code == 3:
             rejected(report)
         assert (tmp_path / "case/original.eml").read_bytes() == RAW
+
+
+def test_readonly_output_parent_does_not_consume_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import mail_triage.trusted_ingress as ingress
+
+    monkeypatch.setattr(ingress.time, "time", lambda: NOW)
+    (tmp_path / "message.eml").write_bytes(RAW)
+    (tmp_path / "policy.json").write_text(json.dumps(policy_data()))
+    (tmp_path / "evidence.json").write_bytes(signed())
+    ledger = tmp_path / "ledger"
+    ledger.mkdir(mode=0o700)
+    readonly = tmp_path / "readonly"
+    readonly.mkdir(mode=0o700)
+    os.chmod(readonly, 0o500)
+    writable = tmp_path / "writable"
+    writable.mkdir(mode=0o700)
+    credentials = json.dumps(
+        {"keys": [{"issuer_id": "synthetic-gateway", "key_id": "fixture-1", "key_hex": KEY.hex()}]}
+    ).encode()
+    args = [
+        "trusted-ingress",
+        str(tmp_path / "message.eml"),
+        "--evidence",
+        str(tmp_path / "evidence.json"),
+        "--trust-policy",
+        str(tmp_path / "policy.json"),
+        "--tenant-id",
+        IDENTITY.tenant_id,
+        "--mailbox-id",
+        IDENTITY.mailbox_id,
+        "--original-id",
+        IDENTITY.message_id,
+        "--replay-dir",
+        str(ledger),
+        "--secrets-stdin",
+    ]
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(credentials)))
+    assert main([*args, "--out", str(readonly / "case")]) == 2
+    assert not list(ledger.iterdir())
+    assert not (readonly / "case").exists()
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(credentials)))
+    assert main([*args, "--out", str(writable / "case")]) == 0
+    assert len(list(ledger.iterdir())) == 1
 
 
 def test_cli_without_private_staging_does_not_consume_replay(

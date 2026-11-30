@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import os
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -11,7 +12,7 @@ from pydantic import SecretStr, ValidationError
 
 from mail_triage.cli import build_report, main
 from mail_triage.osint_cli import apply_osint
-from mail_triage.reporting import render_html
+from mail_triage.reporting import render_html, report_json_bytes, write_case
 from mail_triage.schemas import Report
 from mail_triage.sender_osint import (
     Indicator,
@@ -402,6 +403,28 @@ def test_two_sources_conflict_and_partial_failure():
         assert evidence.lookups[1].status == ("ERROR" if fail else "OBSERVED")
         assert len(evidence.conflicting_to_ids) == (0 if fail else 1)
         assert KEY not in evidence.model_dump_json()
+
+
+def test_attribute_budget_keeps_lookup_status_and_hash(monkeypatch, tmp_path):
+    monkeypatch.setattr("mail_triage.reporting.MAX_REPORT_BYTES", 48_000)
+    items = [
+        attr(uuid=f"00000000-0000-4000-8000-{index:012d}", value="sender.example")
+        for index in range(400)
+    ]
+    evidence, _ = run(items, settings=config(max_attributes=1000))
+    lookup = evidence.lookups[0]
+    assert lookup.status == "OBSERVED"
+    assert lookup.response_sha256 and len(lookup.response_sha256) == 64
+    assert lookup.possibly_truncated is True
+    assert len(lookup.attributes) < len(items)
+    assert any("truncated" in item for item in evidence.limitations)
+    raw = b"From: sender@sender.example\r\n\r\nsynthetic"
+    report = build_report(raw, "synthetic.eml")
+    evidence = evidence.model_copy(update={"input_sha256": hashlib.sha256(raw).hexdigest()})
+    apply_osint(report, evidence)
+    encoded = report_json_bytes(report)
+    assert len(encoded) <= 48_000
+    os.close(write_case(tmp_path / "case", raw, report))
 
 
 def test_cli_mock_case_and_credential_redaction(tmp_path, monkeypatch, capsys):

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import zipfile
@@ -48,13 +49,20 @@ def test_end_to_end_preserves_bytes_and_untrusted_auth(tmp_path: Path) -> None:
     assert report.reputation.gateway_spam_rate.status == "UNKNOWN"
     assert report.disposition == "REVIEW_REQUIRED"
     assert any(p.filename == "../../invoice.docm" for p in report.message.parts)
-    assert sorted(p.name for p in output.iterdir()) == [
-        "original.eml",
-        "report.html",
-        "report.json",
-    ]
+    names = sorted(p.name for p in output.iterdir())
+    assert "original.eml" in names
+    assert "report.html" in names
+    assert "report.json" in names
+    assert "report-view" in names
+    assert ".report-current" in names
+    assert sum(name.startswith(".report-") and name != ".report-current" for name in names) == 1
     assert output.stat().st_mode & 0o777 == 0o700
-    assert all(p.stat().st_mode & 0o777 == 0o600 for p in output.iterdir())
+    for path in output.iterdir():
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            continue
+        expect = 0o700 if stat.S_ISDIR(mode) else 0o600
+        assert stat.S_IMODE(mode) == expect
 
 
 class SafetyInspector(HTMLParser):

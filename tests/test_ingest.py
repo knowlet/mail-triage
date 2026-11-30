@@ -116,6 +116,23 @@ def test_missing_multipart_close_boundary_is_rejected() -> None:
         parse_eml(raw)
 
 
+def test_header_punycode_is_rejected_before_the_parser_decodes_it() -> None:
+    encoded = b"=?punycode?q?caf-dma?="
+    subject = b"From: Sender <sender@example.test>\r\nSubject: " + encoded + b"\r\n\r\nbody\r\n"
+    extended = (
+        b"From: Sender <sender@example.test>\r\n"
+        b"Content-Disposition: attachment; filename*=punycode''caf-dma\r\n"
+        b"\r\nbody\r\n"
+    )
+    for raw in (subject, extended):
+        with pytest.raises(IngestError, match="charset"):
+            parse_eml(raw)
+    allowed = (
+        b"From: Sender <sender@example.test>\r\nSubject: =?utf-8?q?caf=C3=A9?=\r\n\r\nbody\r\n"
+    )
+    assert "caf" in parse_eml(allowed).subject
+
+
 def test_punycode_charset_is_rejected_before_the_text_budget() -> None:
     raw = simple(b"caf-dma", b'Content-Type: text/plain; charset="punycode"\r\n')
     with pytest.raises(IngestError, match="charset"):

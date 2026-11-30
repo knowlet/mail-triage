@@ -8,7 +8,7 @@ from pathlib import Path
 
 from mail_triage.ingest import IngestError, read_eml
 from mail_triage.ingress_contract import IngressTrustPolicy, MessageIdentity
-from mail_triage.reporting import reserve_staging_directory, write_case
+from mail_triage.reporting import output_parent_can_publish, reserve_staging_directory, write_case
 from mail_triage.schemas import Limits
 from mail_triage.trusted_ingress import (
     ReplayLedger,
@@ -54,6 +54,7 @@ def ingress_main(args: argparse.Namespace) -> int:
         else:
             raise FileExistsError
         anchor, owns_anchor = reserve_staging_directory(parent)
+        output_parent_can_publish(parent)
         raw = read_eml(args.input, Limits())
         policy = IngressTrustPolicy.model_validate(
             strict_object(read_eml(args.trust_policy, Limits(max_raw_bytes=65536)))

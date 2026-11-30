@@ -31,6 +31,7 @@ from mail_triage.model_workflow import ModelReview
 from mail_triage.reporting import (
     ReportLimitError,
     open_output_parent,
+    read_case_report_file,
     render_html,
     report_json_bytes,
     write_case,
@@ -148,6 +149,7 @@ _SNAPSHOT_FILES = frozenset(
         "assemblyline-submission.json",
         "connectors.json",
         "graph-provenance.json",
+        "report-view",
         "report.html",
         "report.json",
         "wrapper.eml",
@@ -360,6 +362,7 @@ def _recover_publish(directory: int) -> None:
             os.unlink(staged, dir_fd=directory)
     with suppress(FileNotFoundError):
         os.unlink(_PUBLISH_JOURNAL, dir_fd=directory)
+    _retarget_report_current(directory)
     os.fsync(directory)
 
 
@@ -391,6 +394,50 @@ def _write_journal(directory: int, entries: list[dict[str, object]]) -> None:
     os.fsync(directory)
 
 
+_REPORT_PAIR = ("report.json", "report.html")
+_GENERATION_NAME = re.compile(r"\.report-[0-9a-f]{32}")
+
+
+def _write_report_generation(directory: int, payload: dict[str, bytes]) -> str:
+    """Write one complete report pair into a directory readers do not reference yet."""
+    name = f".report-{uuid4().hex}"
+    os.mkdir(name, 0o700, dir_fd=directory)
+    generated = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        os.fchmod(generated, 0o700)
+        for filename in _REPORT_PAIR:
+            temporary = _create_temp(generated, payload[filename])
+            os.rename(temporary, filename, src_dir_fd=generated, dst_dir_fd=generated)
+        os.fsync(generated)
+    except BaseException:
+        os.close(generated)
+        raise
+    os.close(generated)
+    os.fsync(directory)
+    return name
+
+
+def _point_report_current(directory: int, generation: str) -> None:
+    temporary = f".report-link-{uuid4().hex}"
+    os.symlink(generation, temporary, dir_fd=directory)
+    os.rename(temporary, ".report-current", src_dir_fd=directory, dst_dir_fd=directory)
+    os.fsync(directory)
+
+
+def _retarget_report_current(directory: int) -> None:
+    raw = _read_small(directory, "report-view")
+    if raw is None:
+        return
+    generation = raw.decode("ascii", "replace").strip()
+    if _GENERATION_NAME.fullmatch(generation) is None:
+        return
+    try:
+        os.stat(generation, dir_fd=directory, follow_symlinks=False)
+    except OSError:
+        return
+    _point_report_current(directory, generation)
+
+
 def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
     """Stage every file, record a journal, then replace live names in place.
 
@@ -401,9 +448,29 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
     """
     _recover_publish(directory)
     staged: list[tuple[str, str]] = []
+    generation: str | None = None
     try:
+        report_payload = {name: contents for name, contents in files if name in _REPORT_PAIR}
+        rest = [(name, contents) for name, contents in files if name not in _REPORT_PAIR]
+        if report_payload:
+            for filename in _REPORT_PAIR:
+                kind = _entry_kind(directory, filename)
+                if kind == "directory":
+                    raise IsADirectoryError(
+                        errno.EISDIR, "case snapshot target is a directory", filename
+                    )
+                if kind == "other":
+                    raise OSError(
+                        errno.EINVAL, "case snapshot target is not a regular file", filename
+                    )
+                if filename not in report_payload:
+                    report_payload[filename] = read_case_report_file(
+                        directory, filename, reporting.MAX_REPORT_BYTES
+                    )
+            generation = _write_report_generation(directory, report_payload)
+            rest.append(("report-view", (generation + "\n").encode()))
         prepared: list[tuple[str, str, bool, str]] = []
-        for name, contents in files:
+        for name, contents in rest:
             _check_name(name)
             kind = _entry_kind(directory, name)
             if kind == "directory":
@@ -438,6 +505,8 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
         for temporary, name, _existed, _backup in prepared:
             os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
         os.fsync(directory)
+        if generation is not None:
+            _point_report_current(directory, generation)
     except BaseException:
         _recover_publish(directory)
         raise
@@ -469,9 +538,7 @@ def _read_if_present(directory: int, name: str, limit: int) -> bytes | None:
 
 def _read_case_report(directory: int) -> Report:
     try:
-        raw = read_in_directory(
-            directory, "report.json", Limits(max_raw_bytes=reporting.MAX_REPORT_BYTES)
-        )
+        raw = read_case_report_file(directory, "report.json", reporting.MAX_REPORT_BYTES)
     except ResourceLimitError:
         raise ReportLimitError("Report JSON exceeds the shared read/write limit.") from None
     return Report.model_validate_json(raw)

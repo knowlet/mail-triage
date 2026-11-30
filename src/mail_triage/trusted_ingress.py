@@ -85,11 +85,13 @@ def normalize_domain(value: str) -> str:
     if not value or value != value.strip() or any(c in value for c in "/:@[]\\"):
         raise EvidenceRejected("invalid_domain")
     try:
+        # Validate the complete label sequence first. One optional root dot is
+        # removed only from a value IDNA has already accepted.
         normalized = (
-            idna.encode(value.removesuffix(".").lower(), uts46=False, std3_rules=True)
-            .decode("ascii")
-            .lower()
+            idna.encode(value.lower(), uts46=False, std3_rules=True).decode("ascii").lower()
         )
+        if normalized.endswith("."):
+            normalized = normalized[:-1]
         if "." not in normalized or len(normalized) > 253:
             raise ValueError("Not a qualified domain")
         try:

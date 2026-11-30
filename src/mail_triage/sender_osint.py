@@ -216,6 +216,12 @@ async def lookup_sender(
     lookups: list[Lookup] = []
     last_started: float | None = None
     loop = asyncio.get_running_loop()
+    # Attribute JSON shares the case report budget with the rest of the report.
+    from mail_triage import reporting
+
+    evidence_budget = max(1, reporting.MAX_REPORT_BYTES // 2)
+    evidence_used = 0
+    evidence_truncated = False
     for source in config.sources:
         # Reuse existing TLS/IP/route/byte/deadline protections, with tighter OSINT caps.
         endpoint = source.endpoint.model_copy(
@@ -270,6 +276,16 @@ async def lookup_sender(
                         continue
                     attrs = _attributes(response.content, indicator, config, now)
                     payload = json.loads(response.content)
+                    kept: list[Attribute] = []
+                    truncated = len(payload["response"]["Attribute"]) >= config.max_attributes
+                    for attribute in attrs:
+                        encoded = attribute.model_dump_json().encode()
+                        if evidence_truncated or evidence_used + len(encoded) > evidence_budget:
+                            evidence_truncated = True
+                            truncated = True
+                            break
+                        kept.append(attribute)
+                        evidence_used += len(encoded)
                     lookups.append(
                         Lookup(
                             **fields,
@@ -277,10 +293,9 @@ async def lookup_sender(
                             reason="untrusted_attributes"
                             if attrs
                             else "no_exact_current_or_historical_match",
-                            attributes=attrs,
+                            attributes=kept,
                             response_sha256=digest,
-                            possibly_truncated=len(payload["response"]["Attribute"])
-                            >= config.max_attributes,
+                            possibly_truncated=truncated,
                         )
                     )
                 except ConnectorError as exc:
@@ -305,9 +320,9 @@ async def lookup_sender(
         }
         if len(flags) > 1:
             conflicts.append(indicator)
-    observed = any(item.attributes for item in lookups)
+    observed = any(item.attributes or item.status == "OBSERVED" for item in lookups)
     failed = any(item.status == "ERROR" for item in lookups)
-    return OsintEvidence(
+    evidence = OsintEvidence(
         status="OBSERVED" if observed else "ERROR" if failed else "UNKNOWN",
         execution_mode="MOCK" if inner is not None else "LIVE",
         input_sha256=input_sha256,
@@ -315,3 +330,13 @@ async def lookup_sender(
         lookups=lookups,
         conflicting_to_ids=conflicts,
     )
+    if evidence_truncated:
+        evidence = evidence.model_copy(
+            update={
+                "limitations": [
+                    *evidence.limitations,
+                    "OSINT attribute evidence was truncated to fit the report budget.",
+                ]
+            }
+        )
+    return evidence
