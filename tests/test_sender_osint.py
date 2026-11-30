@@ -405,6 +405,47 @@ def test_two_sources_conflict_and_partial_failure():
         assert KEY not in evidence.model_dump_json()
 
 
+def test_trimmed_attributes_still_record_current_flag_conflicts(monkeypatch):
+    monkeypatch.setattr("mail_triage.reporting.MAX_REPORT_BYTES", 2)
+    settings = config(
+        max_attributes=1000,
+        sources=[
+            Source(
+                source_id="first",
+                endpoint=EndpointPolicy(
+                    origin="https://first.example", pinned_ip="192.0.2.1", allow_private_ip=True
+                ),
+            ).model_dump(),
+            Source(
+                source_id="second",
+                endpoint=EndpointPolicy(
+                    origin="https://second.example", pinned_ip="192.0.2.2", allow_private_ip=True
+                ),
+            ).model_dump(),
+        ],
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        flag = request.url.host != "192.0.2.2"
+        return httpx.Response(200, json={"response": {"Attribute": [attr(to_ids=flag)]}})
+
+    evidence = asyncio.run(
+        lookup_sender(
+            settings,
+            OsintCredentials(keys={"first": SecretStr(KEY), "second": SecretStr(KEY)}),
+            input_sha256=DIGEST,
+            allow_egress=True,
+            inner=httpx.MockTransport(handler),
+        )
+    )
+    assert [item.status for item in evidence.lookups] == ["OBSERVED", "OBSERVED"]
+    assert all(
+        item.response_sha256 and len(item.response_sha256) == 64 for item in evidence.lookups
+    )
+    assert evidence.conflicting_to_ids == [Indicator(kind="domain", value="sender.example")]
+    assert evidence.lookups[1].possibly_truncated is True
+
+
 def test_attribute_budget_keeps_lookup_status_and_hash(monkeypatch, tmp_path):
     monkeypatch.setattr("mail_triage.reporting.MAX_REPORT_BYTES", 48_000)
     items = [

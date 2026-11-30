@@ -222,6 +222,7 @@ async def lookup_sender(
     evidence_budget = max(1, reporting.MAX_REPORT_BYTES // 2)
     evidence_used = 0
     evidence_truncated = False
+    current_flags: dict[Indicator, set[bool]] = {}
     for source in config.sources:
         # Reuse existing TLS/IP/route/byte/deadline protections, with tighter OSINT caps.
         endpoint = source.endpoint.model_copy(
@@ -279,6 +280,9 @@ async def lookup_sender(
                     kept: list[Attribute] = []
                     truncated = len(payload["response"]["Attribute"]) >= config.max_attributes
                     for attribute in attrs:
+                        if attribute.update_recency == "CURRENT":
+                            current_flags.setdefault(indicator, set()).add(attribute.to_ids)
+                    for attribute in attrs:
                         encoded = attribute.model_dump_json().encode()
                         if evidence_truncated or evidence_used + len(encoded) > evidence_budget:
                             evidence_truncated = True
@@ -309,17 +313,7 @@ async def lookup_sender(
                             response_sha256=digest,
                         )
                     )
-    conflicts = []
-    for indicator in config.indicators:
-        flags = {
-            attr.to_ids
-            for lookup in lookups
-            if lookup.indicator == indicator
-            for attr in lookup.attributes
-            if attr.update_recency == "CURRENT"
-        }
-        if len(flags) > 1:
-            conflicts.append(indicator)
+    conflicts = [indicator for indicator, flags in current_flags.items() if len(flags) > 1]
     observed = any(item.attributes or item.status == "OBSERVED" for item in lookups)
     failed = any(item.status == "ERROR" for item in lookups)
     evidence = OsintEvidence(

@@ -2,6 +2,7 @@
 
 import base64
 import copy
+import errno
 import hashlib
 import hmac
 import io
@@ -693,6 +694,62 @@ def test_cli_end_to_end(
         if exit_code == 3:
             rejected(report)
         assert (tmp_path / "case/original.eml").read_bytes() == RAW
+
+
+def test_read_only_filesystem_does_not_consume_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import mail_triage.trusted_ingress as ingress
+
+    monkeypatch.setattr(ingress.time, "time", lambda: NOW)
+    (tmp_path / "message.eml").write_bytes(RAW)
+    (tmp_path / "policy.json").write_text(json.dumps(policy_data()))
+    (tmp_path / "evidence.json").write_bytes(signed())
+    ledger = tmp_path / "ledger"
+    ledger.mkdir(mode=0o700)
+    output_parent = tmp_path / "output"
+    output_parent.mkdir(mode=0o700)
+    credentials = json.dumps(
+        {"keys": [{"issuer_id": "synthetic-gateway", "key_id": "fixture-1", "key_hex": KEY.hex()}]}
+    ).encode()
+    real_mkdir = os.mkdir
+
+    def mkdir(
+        path: str | os.PathLike[str], mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        if os.fsdecode(path).startswith(".mail-triage"):
+            raise OSError(errno.EROFS, "read-only file system")
+        if dir_fd is None:
+            real_mkdir(path, mode)
+        else:
+            real_mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    args = [
+        "trusted-ingress",
+        str(tmp_path / "message.eml"),
+        "--evidence",
+        str(tmp_path / "evidence.json"),
+        "--trust-policy",
+        str(tmp_path / "policy.json"),
+        "--tenant-id",
+        IDENTITY.tenant_id,
+        "--mailbox-id",
+        IDENTITY.mailbox_id,
+        "--original-id",
+        IDENTITY.message_id,
+        "--replay-dir",
+        str(ledger),
+        "--secrets-stdin",
+    ]
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(credentials)))
+    assert main([*args, "--out", str(output_parent / "case")]) == 2
+    assert not list(ledger.iterdir())
+    assert not (output_parent / "case").exists()
+    monkeypatch.setattr(os, "mkdir", real_mkdir)
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(credentials)))
+    assert main([*args, "--out", str(output_parent / "case")]) == 0
+    assert len(list(ledger.iterdir())) == 1
 
 
 def test_readonly_output_parent_does_not_consume_replay(

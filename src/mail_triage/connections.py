@@ -360,9 +360,11 @@ def _recover_publish(directory: int) -> None:
             os.unlink(name, dir_fd=directory)
         if isinstance(staged, str) and _exists(directory, staged):
             os.unlink(staged, dir_fd=directory)
+    # The pointer has to match the restored files before the journal disappears.
+    _retarget_report_current(directory)
+    os.fsync(directory)
     with suppress(FileNotFoundError):
         os.unlink(_PUBLISH_JOURNAL, dir_fd=directory)
-    _retarget_report_current(directory)
     os.fsync(directory)
 
 
@@ -421,6 +423,23 @@ def _point_report_current(directory: int, generation: str) -> None:
     temporary = f".report-link-{uuid4().hex}"
     os.symlink(generation, temporary, dir_fd=directory)
     os.rename(temporary, ".report-current", src_dir_fd=directory, dst_dir_fd=directory)
+    os.fsync(directory)
+
+
+def _link_public_reports(directory: int) -> None:
+    """Point the public report names at the current generation."""
+    for name, target in (
+        ("report.json", ".report-current/report.json"),
+        ("report.html", ".report-current/report.html"),
+    ):
+        try:
+            if os.readlink(name, dir_fd=directory) == target:
+                continue
+        except OSError:
+            pass
+        temporary = f".report-public-{uuid4().hex}"
+        os.symlink(target, temporary, dir_fd=directory)
+        os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
     os.fsync(directory)
 
 
@@ -507,6 +526,7 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
         os.fsync(directory)
         if generation is not None:
             _point_report_current(directory, generation)
+            _link_public_reports(directory)
     except BaseException:
         _recover_publish(directory)
         raise

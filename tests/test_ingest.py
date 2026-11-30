@@ -116,6 +116,22 @@ def test_missing_multipart_close_boundary_is_rejected() -> None:
         parse_eml(raw)
 
 
+def test_language_tagged_header_charset_is_checked_and_body_text_is_not() -> None:
+    tagged = (
+        b"From: Sender <sender@example.test>\r\nSubject: =?punycode*en?q?caf-dma?=\r\n\r\nbody\r\n"
+    )
+    with pytest.raises(IngestError, match="charset"):
+        parse_eml(tagged)
+    quoted = (
+        b"From: Sender <sender@example.test>\r\n"
+        b"Subject: Ordinary\r\n"
+        b"\r\nThe body quotes =?punycode?q?caf-dma?= and stays text.\r\n"
+    )
+    parsed = parse_eml(quoted)
+    assert parsed.subject == "Ordinary"
+    assert "punycode" in parsed.text_segments[0].text
+
+
 def test_header_punycode_is_rejected_before_the_parser_decodes_it() -> None:
     encoded = b"=?punycode?q?caf-dma?="
     subject = b"From: Sender <sender@example.test>\r\nSubject: " + encoded + b"\r\n\r\nbody\r\n"

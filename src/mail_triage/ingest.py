@@ -109,6 +109,8 @@ class _BoundedParser(BytesFeedParser):
         self.header_bytes += sum(len(line.encode("ascii", "surrogateescape")) for line in lines)
         if self.header_bytes > self.limits.max_header_bytes:
             raise ResourceLimitError("Cumulative MIME headers exceed max_header_bytes.")
+        # These lines are still raw. Reject declared codecs before the parser decodes them.
+        _reject_header_charsets("\n".join(lines))
         super()._parse_headers(lines)  # type: ignore[misc]
 
 
@@ -196,18 +198,21 @@ def _decoded_payload(part: MIMEPart) -> bytes:
     return payload
 
 
-_ENCODED_WORD = re.compile(rb"=\?([A-Za-z0-9][A-Za-z0-9_-]{0,40})\?[BbQq]\?[^?\r\n]*\?=")
+# Optional *language is the RFC 2231 form Python's header parser accepts.
+_ENCODED_WORD = re.compile(
+    r"=\?([A-Za-z0-9][A-Za-z0-9_-]{0,40})(?:\*[A-Za-z0-9-]{0,16})?\?[BbQq]\?[^?\r\n]*\?="
+)
 _EXTENDED_PARAMETER = re.compile(
-    rb"(?i)(?:^|[\r\n;])[ \t]*[A-Za-z0-9_-]+\*(?:[0-9]+\*)?=([^';\r\n]*)'"
+    r"(?i)(?:^|[\r\n;])[ \t]*[A-Za-z0-9_-]+\*(?:[0-9]+\*)?=([^';\r\n]*)'"
 )
 
 
-def _reject_raw_header_charsets(raw: bytes) -> None:
-    """Reject codecs named by headers before the parser decodes encoded words."""
-    for match in _ENCODED_WORD.finditer(raw):
-        _text_codec(match.group(1).decode("ascii", "replace"))
-    for match in _EXTENDED_PARAMETER.finditer(raw):
-        charset = match.group(1).decode("ascii", "replace")
+def _reject_header_charsets(headers: str) -> None:
+    """Reject codecs named by this part's raw headers, not by body text."""
+    for match in _ENCODED_WORD.finditer(headers):
+        _text_codec(match.group(1))
+    for match in _EXTENDED_PARAMETER.finditer(headers):
+        charset = match.group(1)
         if charset:
             _text_codec(charset)
 
@@ -221,7 +226,6 @@ def parse_eml(raw: bytes, limits: Limits | None = None) -> ParsedEmail:
         raise IngestError("EML input needs a header/body separator.")
     if any(len(line) > limits.max_line_bytes for line in re.split(rb"\r\n|\n|\r", raw)):
         raise ResourceLimitError("EML line exceeds max_line_bytes.")
-    _reject_raw_header_charsets(raw)
 
     try:
         parser = _BoundedParser(limits)

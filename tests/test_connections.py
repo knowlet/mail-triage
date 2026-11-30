@@ -1251,6 +1251,108 @@ def test_recovery_renames_backup_over_the_live_report(
     assert (case / "report.html").is_file()
 
 
+def test_rollback_restores_the_report_pointer_before_dropping_the_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mail_triage import connections
+
+    case = tmp_path / "case"
+    execute(case)
+    old_json = (case / "report.json").read_bytes()
+    old_html = (case / "report.html").read_bytes()
+    old_connectors = (case / "connectors.json").read_bytes()
+    old_view = (case / "report-view").read_text().strip()
+    new_name = ".report-" + "ab" * 16
+    (case / new_name).mkdir(mode=0o700)
+    (case / new_name / "report.json").write_bytes(old_json + b"\n")
+    (case / new_name / "report.html").write_bytes(old_html + b"\n")
+    (case / ".report-current").unlink()
+    (case / ".report-current").symlink_to(new_name)
+    (case / "report-view").write_text(new_name + "\n")
+    (case / "connectors.json").write_bytes(old_connectors + b"\n")
+    backup_view = ".backup-" + "11" * 16
+    backup_connectors = ".backup-" + "22" * 16
+    (case / backup_view).write_text(old_view + "\n")
+    (case / backup_connectors).write_bytes(old_connectors)
+    (case / "publish-journal.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "name": "report-view",
+                        "backup": backup_view,
+                        "staged": None,
+                        "existed": True,
+                    },
+                    {
+                        "name": "connectors.json",
+                        "backup": backup_connectors,
+                        "staged": None,
+                        "existed": True,
+                    },
+                ],
+            }
+        )
+    )
+    real_unlink = os.unlink
+
+    def unlink(path: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
+        name = os.fsdecode(path)
+        if dir_fd is None:
+            real_unlink(path)
+        else:
+            real_unlink(path, dir_fd=dir_fd)
+        if name == "publish-journal.json":
+            raise OSError(errno.EIO, "after-journal")
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    descriptor = os.open(case, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(OSError, match="after-journal"):
+            connections._recover_publish(descriptor)
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        connections._recover_publish(descriptor)
+    finally:
+        os.close(descriptor)
+    assert (case / "report.json").read_bytes() == old_json
+    assert (case / "report.html").read_bytes() == old_html
+    assert (case / "connectors.json").read_bytes() == old_connectors
+
+
+def test_readback_updates_legacy_public_report_files(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    execute(case)
+    old_json = (case / "report.json").read_bytes()
+    old_html = (case / "report.html").read_bytes()
+    for name in ("report.json", "report.html"):
+        payload = (case / name).read_bytes()
+        (case / name).unlink()
+        (case / name).write_bytes(payload)
+    for child in list(case.iterdir()):
+        if child.name == "report-view" or child.name.startswith(".report"):
+            if child.is_dir() and not child.is_symlink():
+                for nested in child.iterdir():
+                    nested.unlink()
+                child.rmdir()
+            else:
+                child.unlink()
+    asyncio.run(
+        resume_assemblyline_case(
+            polling_settings(max_polls=1),
+            credentials(),
+            case=case,
+            inner=demo_transport(FIXTURE.read_bytes(), []),
+        )
+    )
+    refreshed_json = (case / "report.json").read_bytes()
+    refreshed_html = (case / "report.html").read_bytes()
+    assert refreshed_json != old_json
+    assert refreshed_html != old_html
+    report = Report.model_validate_json(refreshed_json)
+    assert report.reputation.assemblyline.reason.encode() in refreshed_html
+
+
 def test_interrupted_report_pair_stays_one_generation_for_readers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -420,6 +420,30 @@ def output_parent_can_publish(output_parent: int) -> None:
     _load_renameat2()
 
 
+def prove_directory_publish(anchor: int, output_parent: int) -> None:
+    """Create a staging directory and rename it onto the output filesystem.
+
+    Mode bits do not show that the mount is writable. A failure here happens
+    before any one-shot replay token is consumed.
+    """
+    probe = f".mail-triage-probe-{uuid4().hex}"
+    destination = f".mail-triage-probe-{uuid4().hex}"
+    os.mkdir(probe, 0o700, dir_fd=anchor)
+    try:
+        created = os.stat(probe, dir_fd=anchor, follow_symlinks=False)
+        _rename_noreplace(anchor, probe, output_parent, destination, expect=created)
+    except BaseException:
+        with suppress(OSError):
+            os.rmdir(probe, dir_fd=anchor)
+        raise
+    try:
+        os.rmdir(destination, dir_fd=output_parent)
+    except OSError:
+        with suppress(OSError):
+            os.rmdir(probe, dir_fd=anchor)
+        raise
+
+
 def reserve_staging_directory(output_parent: int) -> tuple[int, bool]:
     """Open the private staging directory for ``output_parent``.
 
