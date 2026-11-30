@@ -1007,6 +1007,129 @@ def test_submission_writer_uses_the_reader_ceiling(
     assert list(output.glob("assemblyline-readback-*.json")) == []
 
 
+def _plant_journal(case: Path, entries: list[dict[str, object]]) -> None:
+    (case / "publish-journal.json").write_text(json.dumps({"version": 1, "entries": entries}))
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [{"name": "original.eml", "backup": None, "staged": None, "existed": False}],
+        [{"name": "report.json", "backup": None, "staged": None, "existed": True}],
+        [
+            {
+                "name": "report.json",
+                "backup": ".backup-" + "ab" * 16,
+                "staged": None,
+                "existed": False,
+            }
+        ],
+        [
+            {
+                "name": "report.json",
+                "backup": ".backup-" + "ab" * 16,
+                "staged": None,
+                "existed": True,
+            },
+            {
+                "name": "report.json",
+                "backup": ".backup-" + "cd" * 16,
+                "staged": None,
+                "existed": True,
+            },
+        ],
+    ],
+)
+def test_corrupt_journal_does_not_change_case_files(
+    tmp_path: Path, entries: list[dict[str, object]]
+) -> None:
+    case = tmp_path / "case"
+    execute(case)
+    original = (case / "original.eml").read_bytes()
+    report = (case / "report.json").read_bytes()
+    _plant_journal(case, entries)
+    with pytest.raises(ConnectorError, match="^case_rejected$"):
+        asyncio.run(
+            resume_assemblyline_case(
+                polling_settings(max_polls=1),
+                credentials(),
+                case=case,
+                inner=demo_transport(FIXTURE.read_bytes(), []),
+            )
+        )
+    assert (case / "original.eml").read_bytes() == original
+    assert (case / "report.json").read_bytes() == report
+    assert (case / "publish-journal.json").is_file()
+
+
+def test_backup_links_are_synced_before_live_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple[str, object]] = []
+    real_link = os.link
+    real_rename = os.rename
+    real_fsync = os.fsync
+
+    def link(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> None:
+        events.append(("link", os.fsdecode(dst)))
+        real_link(
+            src,
+            dst,
+            src_dir_fd=src_dir_fd,
+            dst_dir_fd=dst_dir_fd,
+            follow_symlinks=follow_symlinks,
+        )
+
+    def rename(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        events.append(("rename", os.fsdecode(dst)))
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    def fsync(descriptor: int) -> None:
+        events.append(("fsync", stat.S_ISDIR(os.fstat(descriptor).st_mode)))
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(os, "rename", rename)
+    monkeypatch.setattr(os, "fsync", fsync)
+    case = tmp_path / "case"
+    execute(case)
+    events.clear()
+    asyncio.run(
+        resume_assemblyline_case(
+            polling_settings(max_polls=1),
+            credentials(),
+            case=case,
+            inner=demo_transport(FIXTURE.read_bytes(), []),
+        )
+    )
+    live = next(
+        index
+        for index, event in enumerate(events)
+        if event[0] == "rename"
+        and not str(event[1]).startswith(".")
+        and event[1] != "publish-journal.json"
+    )
+    links = [index for index, event in enumerate(events) if event[0] == "link" and index < live]
+    assert links
+    assert any(
+        event[0] == "fsync" and event[1] and max(links) < index < live
+        for index, event in enumerate(events)
+    )
+
+
 def test_readback_restores_report_removed_by_an_interrupted_publish(tmp_path: Path) -> None:
     case = tmp_path / "case"
     execute(case)

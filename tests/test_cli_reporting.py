@@ -246,6 +246,23 @@ def test_report_within_the_shared_budget_round_trips(tmp_path: Path) -> None:
     assert loaded.message.subject == report.message.subject
 
 
+def test_shared_directory_is_not_a_staging_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mail_triage import reporting
+
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    os.chmod(parent, 0o777)
+    monkeypatch.setattr(reporting, "_directory_is_private", lambda _info: False)
+    raw = FIXTURE.read_bytes()
+    report = build_report(raw, "synthetic.eml")
+    with pytest.raises(OSError, match="private directory"):
+        write_case(parent / "case", raw, report)
+    assert not (parent / "case").exists()
+    assert list(tmp_path.rglob(".mail-triage-*")) == []
+
+
 def test_empty_staging_directory_swapped_before_open_is_not_used(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -252,7 +252,8 @@ def _private_anchor(output_parent: int) -> tuple[int, bool]:
     """Find a same-device directory other users cannot modify.
 
     The caller closes the returned descriptor only when the second value is true.
-    If no ancestor qualifies, the output parent itself is the anchor.
+    A shared directory is not used as a fallback: staging is refused when no
+    protecting directory is on the output filesystem.
     """
     device = os.fstat(output_parent).st_dev
     current = output_parent
@@ -280,7 +281,7 @@ def _private_anchor(output_parent: int) -> tuple[int, bool]:
         pass
     for extra in opened:
         os.close(extra)
-    return output_parent, False
+    raise OSError(errno.EPERM, "case staging requires a private directory")
 
 
 def _open_created(parent: int, name: str) -> int:

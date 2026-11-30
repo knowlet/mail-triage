@@ -141,6 +141,19 @@ MAX_CONNECTORS_BYTES = 1024 * 1024
 _FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
 _BACKUP_NAME = re.compile(r"\.backup-[0-9a-f]{32}")
 _STAGED_NAME = re.compile(r"\.update-[0-9a-f]{32}")
+_READBACK_NAME = re.compile(r"assemblyline-readback-[0-9a-f]{32}\.json")
+_SNAPSHOT_FILES = frozenset(
+    {
+        "assemblyline-analysis.json",
+        "assemblyline-submission.json",
+        "connectors.json",
+        "graph-provenance.json",
+        "report.html",
+        "report.json",
+        "wrapper.eml",
+    }
+)
+_JOURNAL_FIELDS = frozenset({"name", "backup", "staged", "existed"})
 _PUBLISH_JOURNAL = "publish-journal.json"
 
 
@@ -218,7 +231,16 @@ def _exists(directory: int, name: str) -> bool:
     return True
 
 
+def _snapshot_target(name: str) -> bool:
+    return name in _SNAPSHOT_FILES or _READBACK_NAME.fullmatch(name) is not None
+
+
 def _journal_entries(raw: bytes) -> list[dict[str, object]]:
+    """Return journal entries only when every one is a snapshot the writer can publish.
+
+    Validation finishes before any live name is changed. ``original.eml`` is not a
+    snapshot target, and backup metadata must match whether the name already existed.
+    """
     value = json.loads(raw)
     if not isinstance(value, dict) or value.get("version") != 1:
         raise ConnectorError("case_rejected")
@@ -226,25 +248,39 @@ def _journal_entries(raw: bytes) -> list[dict[str, object]]:
     if not isinstance(entries, list):
         raise ConnectorError("case_rejected")
     checked: list[dict[str, object]] = []
+    names: set[str] = set()
+    backups: set[str] = set()
+    staged_names: set[str] = set()
     for entry in entries:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or set(entry) != _JOURNAL_FIELDS:
             raise ConnectorError("case_rejected")
-        name = entry.get("name")
-        backup = entry.get("backup")
-        staged = entry.get("staged")
-        existed = entry.get("existed")
-        if not isinstance(name, str) or _FILE_NAME.fullmatch(name) is None:
-            raise ConnectorError("case_rejected")
-        if backup is not None and (
-            not isinstance(backup, str) or _BACKUP_NAME.fullmatch(backup) is None
-        ):
-            raise ConnectorError("case_rejected")
-        if staged is not None and (
-            not isinstance(staged, str) or _STAGED_NAME.fullmatch(staged) is None
-        ):
+        name = entry["name"]
+        backup = entry["backup"]
+        staged = entry["staged"]
+        existed = entry["existed"]
+        if not isinstance(name, str) or not _snapshot_target(name) or name in names:
             raise ConnectorError("case_rejected")
         if not isinstance(existed, bool):
             raise ConnectorError("case_rejected")
+        if existed:
+            if (
+                not isinstance(backup, str)
+                or _BACKUP_NAME.fullmatch(backup) is None
+                or backup in backups
+            ):
+                raise ConnectorError("case_rejected")
+            backups.add(backup)
+        elif backup is not None:
+            raise ConnectorError("case_rejected")
+        if staged is not None and (
+            not isinstance(staged, str)
+            or _STAGED_NAME.fullmatch(staged) is None
+            or staged in staged_names
+        ):
+            raise ConnectorError("case_rejected")
+        names.add(name)
+        if isinstance(staged, str):
+            staged_names.add(staged)
         checked.append(entry)
     return checked
 
@@ -359,8 +395,9 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
     """Stage every file, record a journal, then replace live names in place.
 
     Existing files stay linked at their names until ``rename`` puts the new
-    bytes there, so a kill cannot leave ``report.json`` absent. The journal
-    restores the previous generation if that publish did not finish.
+    bytes there, so a kill cannot leave ``report.json`` absent. Every backup
+    link is synced before the first live replacement. The journal restores the
+    previous generation if that publish did not finish.
     """
     _recover_publish(directory)
     staged: list[tuple[str, str]] = []
@@ -386,7 +423,7 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
             for temporary, name, existed, backup in prepared
         ]
         _write_journal(directory, entries)
-        for temporary, name, existed, backup in prepared:
+        for _temporary, name, existed, backup in prepared:
             if existed:
                 os.link(
                     name,
@@ -395,6 +432,10 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
                     dst_dir_fd=directory,
                     follow_symlinks=False,
                 )
+        # Make every backup durable before any live name changes. A later crash
+        # can then restore one generation instead of skipping a missing backup.
+        os.fsync(directory)
+        for temporary, name, _existed, _backup in prepared:
             os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
         os.fsync(directory)
     except BaseException:
