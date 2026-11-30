@@ -8,7 +8,7 @@ from pathlib import Path
 
 from mail_triage.ingest import IngestError, read_eml
 from mail_triage.ingress_contract import IngressTrustPolicy, MessageIdentity
-from mail_triage.reporting import write_case
+from mail_triage.reporting import reserve_staging_directory, write_case
 from mail_triage.schemas import Limits
 from mail_triage.trusted_ingress import (
     ReplayLedger,
@@ -37,13 +37,15 @@ def add_ingress_arguments(parser: argparse.ArgumentParser) -> None:
 def ingress_main(args: argparse.Namespace) -> int:
     output = args.out.absolute()
     parent: int | None = None
+    anchor: int | None = None
+    owns_anchor = False
     try:
         if output.name in {"", ".", ".."} or "/" in output.name:
             raise ValueError("Case directory name must be a single path component.")
         if args.out.exists() or args.out.is_symlink():
             raise FileExistsError
-        # A symlinked parent is not a directory for this command. Open it before the
-        # replay token is consumed, then reuse the same descriptor for the case.
+        # A symlinked parent is not a directory for this command. Reserve a private
+        # staging directory before the replay token is consumed.
         parent = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.stat(output.name, dir_fd=parent, follow_symlinks=False)
@@ -51,6 +53,7 @@ def ingress_main(args: argparse.Namespace) -> int:
             pass
         else:
             raise FileExistsError
+        anchor, owns_anchor = reserve_staging_directory(parent)
         raw = read_eml(args.input, Limits())
         policy = IngressTrustPolicy.model_validate(
             strict_object(read_eml(args.trust_policy, Limits(max_raw_bytes=65536)))
@@ -80,7 +83,7 @@ def ingress_main(args: argparse.Namespace) -> int:
             assessment = assessment.model_copy(update={"reason_code": "evidence_input_unavailable"})
             report.authentication.trusted_ingress = assessment
             report.warnings[-1] = "Trusted ingress evidence input is unavailable or oversized."
-        os.close(write_case(args.out, raw, report, parent_fd=parent))
+        os.close(write_case(args.out, raw, report, parent_fd=parent, anchor_fd=anchor))
     except FileExistsError:
         print(json.dumps({"error": "output_already_exists"}), file=sys.stderr)
         return 2
@@ -89,6 +92,8 @@ def ingress_main(args: argparse.Namespace) -> int:
         print(json.dumps({"error": "ingress_input_or_configuration_rejected"}), file=sys.stderr)
         return 2
     finally:
+        if owns_anchor and anchor is not None:
+            os.close(anchor)
         if parent is not None:
             os.close(parent)
     print(

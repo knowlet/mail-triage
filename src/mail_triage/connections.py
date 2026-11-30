@@ -606,6 +606,21 @@ def _directory_matches(case: Path, held: _Held) -> bool:
     return stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == (held.dev, held.ino)
 
 
+def _require_case_marker(directory: int) -> None:
+    """Require the immutable original before recovery may rename or delete names."""
+    try:
+        descriptor = os.open(
+            "original.eml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+        )
+    except OSError as exc:
+        raise ConnectorError("case_rejected") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ConnectorError("case_rejected")
+    finally:
+        os.close(descriptor)
+
+
 async def _lock_directory(descriptor: int, cancel: asyncio.Event | None) -> None:
     while True:
         if _try_lock(descriptor):
@@ -642,6 +657,7 @@ async def _case_directory(
         info = os.fstat(descriptor)
         if not stat.S_ISDIR(info.st_mode) or task is None:
             raise ConnectorError("case_rejected")
+        _require_case_marker(descriptor)
         _recover_publish(descriptor)
         state = _Held(descriptor, task, info.st_dev, info.st_ino)
         token = _CASE_LOCK.set(state)

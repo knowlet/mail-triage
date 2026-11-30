@@ -208,7 +208,8 @@ def evaluate_results(assertion: IngressAssertionV1) -> VerifiedResults:
         spf.result, spf.domain, assertion.header_from_domain, assertion.dmarc.aspf
     )
     if spf.identity == "helo" and not spf.null_mail_from:
-        spf_alignment = "FAIL"  # HELO pass cannot replace a non-null MAIL FROM for DMARC.
+        # A HELO result says nothing about a non-null MAIL FROM identity.
+        spf_alignment = "UNKNOWN"
     signatures = assertion.dkim.signatures
     dkim_alignment = _or_alignment(
         [

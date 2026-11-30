@@ -5,8 +5,10 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -374,3 +376,58 @@ def test_publish_does_not_rename_a_staging_directory_swapped_after_open(
     assert kept.parent != output
     assert not output.exists()
     assert (parent / "aside-case" / "original.eml").read_bytes() == raw
+
+
+def test_installed_wheel_connect_demo_loads_packaged_fixture(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[1]
+    uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+    dist = tmp_path / "dist"
+    build = subprocess.run(
+        [uv, "build", "--wheel", "--out-dir", str(dist)],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build.returncode == 0, build.stderr
+    wheel = next(dist.glob("mail_triage-*.whl"))
+    assert "mail_triage/synthetic-phish.eml" in zipfile.ZipFile(wheel).namelist()
+    target = tmp_path / "install"
+    installed = subprocess.run(
+        [
+            uv,
+            "pip",
+            "install",
+            "--python",
+            sys.executable,
+            "--no-deps",
+            "--target",
+            str(target),
+            str(wheel),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert installed.returncode == 0, installed.stderr
+    output = tmp_path / "case"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(target)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "from mail_triage.cli import main\n"
+            "raise SystemExit(main(['connect-demo', '--out', sys.argv[1]]))\n",
+            str(output),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    records = json.loads((output / "mock-requests.json").read_text())
+    assert records and records[0]["method"] == "GET"

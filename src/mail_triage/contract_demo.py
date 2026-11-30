@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
+from importlib.resources import as_file, files
 from pathlib import Path
 
 import httpx
@@ -224,8 +225,8 @@ def demo_transport(original: bytes, calls: list[dict[str, object]]) -> httpx.Moc
 
 
 async def run_demo(output: Path, *, poll_assemblyline: bool = False) -> ConnectorRun:
-    fixture = Path(__file__).resolve().parents[2] / "fixtures" / "synthetic-phish.eml"
-    original = read_eml(fixture, Limits())
+    with as_file(files("mail_triage").joinpath("synthetic-phish.eml")) as fixture:
+        original = read_eml(Path(fixture), Limits())
     if hashlib.sha256(original).hexdigest() != FIXTURE_SHA256:
         raise ConnectorError("authored_fixture_mismatch")
     calls: list[dict[str, object]] = []

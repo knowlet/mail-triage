@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import os
 import re
@@ -21,6 +22,63 @@ class IngestError(ValueError):
 
 class ResourceLimitError(IngestError):
     """The input exceeds an ingestion resource budget."""
+
+
+# Linear email charsets only. Message-selected codecs such as punycode are rejected
+# before decoding because their cost is not bounded by the text budget.
+_TEXT_CODECS = {
+    "ascii": "ascii",
+    "us-ascii": "ascii",
+    "utf-8": "utf-8",
+    "utf8": "utf-8",
+    "utf-16": "utf-16",
+    "utf-16be": "utf-16-be",
+    "utf-16le": "utf-16-le",
+    "iso-8859-1": "iso8859-1",
+    "latin-1": "iso8859-1",
+    "latin1": "iso8859-1",
+    "windows-1252": "cp1252",
+    "cp1252": "cp1252",
+}
+for _suffix in (*range(2, 12), *range(13, 17)):
+    _TEXT_CODECS[f"iso-8859-{_suffix}"] = f"iso8859-{_suffix}"
+for _page in range(1250, 1259):
+    _TEXT_CODECS[f"windows-{_page}"] = f"cp{_page}"
+    _TEXT_CODECS[f"cp{_page}"] = f"cp{_page}"
+
+
+def _text_codec(charset: str | None) -> str:
+    if charset is None:
+        return "ascii"
+    codec = _TEXT_CODECS.get(charset.strip().lower().replace("_", "-"))
+    if codec is None:
+        raise IngestError("Unsupported text charset.")
+    return codec
+
+
+def _decode_text(payload: bytes, charset: str | None, remaining: int) -> str:
+    """Decode with a linear codec and stop once the character budget is exceeded."""
+    decoder = codecs.getincrementaldecoder(_text_codec(charset))("strict")
+    pieces: list[str] = []
+    produced = 0
+    offset = 0
+    while True:
+        finished = offset >= len(payload)
+        if finished:
+            chunk = b""
+        else:
+            step = max(1, (remaining - produced + 1) * 4)
+            chunk = payload[offset : offset + step]
+            offset += len(chunk)
+            finished = offset >= len(payload)
+        text = decoder.decode(chunk, finished)
+        if produced + len(text) > remaining:
+            raise ResourceLimitError("Message text exceeds max_text_chars.")
+        if text:
+            pieces.append(text)
+            produced += len(text)
+        if finished:
+            return "".join(pieces)
 
 
 class _BoundedParser(BytesFeedParser):
@@ -210,10 +268,10 @@ def _inventory(message: EmailMessage, limits: Limits) -> ParsedEmail:
             )
         )
         if media_type in {"text/plain", "text/html"} and not is_attachment:
-            text = payload.decode(part.get_content_charset() or "us-ascii", errors="strict")
+            text = _decode_text(
+                payload, part.get_content_charset(), limits.max_text_chars - text_total
+            )
             text_total += len(text)
-            if text_total > limits.max_text_chars:
-                raise ResourceLimitError("Message text exceeds max_text_chars.")
             segments.append(
                 TextSegment(
                     part_id=part_id,

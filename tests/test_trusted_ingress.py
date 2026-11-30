@@ -286,7 +286,6 @@ def signature(
         "negative",
         "failed_aligned_signature",
         "null_helo",
-        "nonnull_helo",
         "no_policy",
         "monitoring_policy",
         "unknown",
@@ -307,10 +306,8 @@ def test_mechanism_combinations(tmp_path: Path, scenario: str) -> None:
         p["spf"]["result"] = p["dmarc"]["result"] = p["alignment"]["spf"] = "FAIL"
         if scenario == "failed_aligned_signature":
             p["dkim"]["signatures"] = [signature(result="FAIL")]
-    elif scenario in {"null_helo", "nonnull_helo"}:
-        p["spf"].update(identity="helo", null_mail_from=scenario == "null_helo")
-        if scenario == "nonnull_helo":
-            p["dmarc"]["result"] = p["alignment"]["spf"] = "FAIL"
+    elif scenario == "null_helo":
+        p["spf"].update(identity="helo", null_mail_from=True)
     elif scenario == "no_policy":
         p["dmarc"].update(result="NONE", policy=None, policy_domain=None, policy_record_sha256=None)
     elif scenario == "monitoring_policy":
@@ -683,6 +680,64 @@ def test_cli_end_to_end(
         assert (tmp_path / "case/original.eml").read_bytes() == RAW
 
 
+def test_cli_without_private_staging_does_not_consume_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import mail_triage.reporting as reporting
+    import mail_triage.trusted_ingress as ingress
+
+    monkeypatch.setattr(ingress.time, "time", lambda: NOW)
+    (tmp_path / "message.eml").write_bytes(RAW)
+    (tmp_path / "policy.json").write_text(json.dumps(policy_data()))
+    (tmp_path / "evidence.json").write_bytes(signed())
+    ledger = tmp_path / "ledger"
+    ledger.mkdir(mode=0o700)
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o777)
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    credentials = json.dumps(
+        {"keys": [{"issuer_id": "synthetic-gateway", "key_id": "fixture-1", "key_hex": KEY.hex()}]}
+    ).encode()
+    real_private = reporting._directory_is_private
+    state = {"block": True}
+
+    def predicate(info: os.stat_result) -> bool:
+        return False if state["block"] else real_private(info)
+
+    monkeypatch.setattr(reporting, "_directory_is_private", predicate)
+    args = [
+        "trusted-ingress",
+        str(tmp_path / "message.eml"),
+        "--evidence",
+        str(tmp_path / "evidence.json"),
+        "--trust-policy",
+        str(tmp_path / "policy.json"),
+        "--tenant-id",
+        IDENTITY.tenant_id,
+        "--mailbox-id",
+        IDENTITY.mailbox_id,
+        "--original-id",
+        IDENTITY.message_id,
+        "--replay-dir",
+        str(ledger),
+        "--secrets-stdin",
+    ]
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(credentials)))
+    assert main([*args, "--out", str(shared / "case")]) == 2
+    assert json.loads(capsys.readouterr().err) == {
+        "error": "ingress_input_or_configuration_rejected"
+    }
+    assert not list(ledger.iterdir())
+    assert not (shared / "case").exists()
+
+    state["block"] = False
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(credentials)))
+    assert main([*args, "--out", str(private / "case")]) == 0
+    assert (private / "case/original.eml").read_bytes() == RAW
+    assert len(list(ledger.iterdir())) == 1
+
+
 @pytest.mark.parametrize(
     "parent_kind", ["missing", "file", "dangling_symlink", "directory_symlink"]
 )
@@ -756,6 +811,27 @@ def test_cli_invalid_output_parent_does_not_consume_replay(
     report = Report.model_validate_json((parent / "retry/report.json").read_bytes())
     rejected(report, "replayed_event")
     assert len(list(ledger.iterdir())) == 1
+
+
+def test_nonnull_helo_spf_does_not_authorize_dmarc_failure(tmp_path: Path) -> None:
+    failed = payload()
+    failed["spf"].update(identity="helo", null_mail_from=False)
+    failed["alignment"]["spf"] = "UNKNOWN"
+    failed["dmarc"]["result"] = "FAIL"
+    (tmp_path / "failed").mkdir()
+    rejected(review(tmp_path / "failed", failed), "dmarc_fail_inconsistent_with_evidence")
+    unknown = payload()
+    unknown["event_id"] = "synthetic-event-helo-unknown"
+    unknown["spf"].update(identity="helo", null_mail_from=False)
+    unknown["alignment"]["spf"] = "UNKNOWN"
+    unknown["dmarc"]["result"] = "UNKNOWN"
+    (tmp_path / "unknown").mkdir()
+    accepted = review(tmp_path / "unknown", unknown).authentication.trusted_ingress
+    assert accepted is not None and accepted.status == "ACCEPTED"
+    assert accepted.results.spf == "PASS"
+    assert accepted.results.spf_alignment == "UNKNOWN"
+    assert accepted.results.dmarc == "UNKNOWN"
+    assert accepted.results.alignment == "UNKNOWN"
 
 
 def test_missing_smtp_context_can_preserve_dkim_only_evidence(tmp_path: Path) -> None:

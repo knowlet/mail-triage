@@ -363,13 +363,31 @@ def _rename_noreplace(
         raise OSError(error, os.strerror(error), dest)
 
 
-def write_case(output: Path, raw: bytes, report: Report, *, parent_fd: int | None = None) -> int:
+def reserve_staging_directory(output_parent: int) -> tuple[int, bool]:
+    """Open the private staging directory for ``output_parent``.
+
+    The caller closes the descriptor when the second value is true. Call this
+    before any action that cannot be repeated, then pass the descriptor to
+    :func:`write_case`.
+    """
+    return _private_anchor(output_parent)
+
+
+def write_case(
+    output: Path,
+    raw: bytes,
+    report: Report,
+    *,
+    parent_fd: int | None = None,
+    anchor_fd: int | None = None,
+) -> int:
     """Create a private case directory and return its O_RDONLY descriptor.
 
     The caller closes the descriptor. The case is built under a private
     same-filesystem directory other users cannot modify, then published into the
     output parent with one no-replace rename. ``parent_fd`` is an already-open
-    ``O_DIRECTORY|O_NOFOLLOW`` descriptor and is not closed.
+    ``O_DIRECTORY|O_NOFOLLOW`` descriptor and is not closed. ``anchor_fd``, when
+    given, is a descriptor from :func:`reserve_staging_directory` and is not closed.
     """
     if report.provenance.sha256 != hashlib.sha256(
         raw
@@ -397,7 +415,10 @@ def write_case(output: Path, raw: bytes, report: Report, *, parent_fd: int | Non
     case: int | None = None
     published = False
     try:
-        anchor, owns_anchor = _private_anchor(parent)
+        if anchor_fd is None:
+            anchor, owns_anchor = _private_anchor(parent)
+        else:
+            anchor = anchor_fd
         try:
             os.stat(name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:

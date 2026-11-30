@@ -1252,6 +1252,23 @@ def test_recovery_renames_backup_over_the_live_report(
     assert (case / "report.html").is_file()
 
 
+def test_readback_does_not_delete_backups_outside_a_case(tmp_path: Path) -> None:
+    unrelated = tmp_path / "notes"
+    unrelated.mkdir()
+    backup = unrelated / (".backup-" + "ab" * 16)
+    backup.write_bytes(b"keep-unrelated-backup")
+    with pytest.raises(ConnectorError, match="^case_rejected$"):
+        asyncio.run(
+            resume_assemblyline_case(
+                polling_settings(max_polls=1),
+                credentials(),
+                case=unrelated,
+                inner=demo_transport(FIXTURE.read_bytes(), []),
+            )
+        )
+    assert backup.read_bytes() == b"keep-unrelated-backup"
+
+
 def test_orphan_backup_is_removed_when_no_journal_remains(tmp_path: Path) -> None:
     case = tmp_path / "case"
     execute(case)

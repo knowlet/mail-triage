@@ -1,5 +1,6 @@
 """MIME limits and safety tests; all inputs are authored synthetic messages."""
 
+import codecs
 import hashlib
 import os
 from pathlib import Path
@@ -113,6 +114,40 @@ def test_missing_multipart_close_boundary_is_rejected() -> None:
     raw = multipart([b"Content-Type: text/plain\r\n\r\nbody"]).removesuffix(b"--BOUNDARY--\r\n")
     with pytest.raises(IngestError):
         parse_eml(raw)
+
+
+def test_punycode_charset_is_rejected_before_the_text_budget() -> None:
+    raw = simple(b"caf-dma", b'Content-Type: text/plain; charset="punycode"\r\n')
+    with pytest.raises(IngestError, match="charset"):
+        parse_eml(raw, Limits(max_text_chars=3))
+
+
+def test_text_budget_stops_during_decoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    fed: list[bytes] = []
+    original = codecs.getincrementaldecoder
+
+    def spy(encoding: str):
+        factory = original(encoding)
+
+        def make(errors: str = "strict"):
+            decoder = factory(errors)
+            decode = decoder.decode
+
+            def wrapped(data: bytes, final: bool = False) -> str:
+                fed.append(data)
+                return decode(data, final)
+
+            decoder.decode = wrapped
+            return decoder
+
+        return make
+
+    monkeypatch.setattr(codecs, "getincrementaldecoder", spy)
+    body = b"a" * 20_000
+    raw = simple(body, b"Content-Type: text/plain; charset=utf-8\r\n")
+    with pytest.raises(ResourceLimitError, match="max_text_chars"):
+        parse_eml(raw, Limits(max_text_chars=3, max_line_bytes=32_000))
+    assert fed and sum(len(chunk) for chunk in fed) < len(body)
 
 
 def test_raw_and_line_limits() -> None:
