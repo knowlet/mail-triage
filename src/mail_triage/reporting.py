@@ -238,22 +238,105 @@ def _load_renameat2() -> Callable[..., int]:
     return loaded
 
 
-def _open_verified(parent: int, name: str) -> int:
-    """Open a directory we just created and reject a swapped-in replacement.
+def _directory_is_private(info: os.stat_result) -> bool:
+    """True when this user owns a directory that other users cannot write."""
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and info.st_mode & stat.S_IWUSR != 0
+        and info.st_mode & 0o022 == 0
+    )
 
-    A different real directory can sit at this name before ``open``. It is not
-    chmodded or emptied; only an empty directory that is still this name is kept.
+
+def _private_anchor(output_parent: int) -> tuple[int, bool]:
+    """Find a same-device directory other users cannot modify.
+
+    The caller closes the returned descriptor only when the second value is true.
+    If no ancestor qualifies, the output parent itself is the anchor.
     """
-    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    device = os.fstat(output_parent).st_dev
+    current = output_parent
+    opened: list[int] = []
     try:
-        if not _same_directory(parent, name, os.fstat(descriptor)):
+        while True:
+            info = os.fstat(current)
+            if info.st_dev == device and _directory_is_private(info):
+                for extra in opened:
+                    if extra != current:
+                        os.close(extra)
+                return current, current != output_parent
+            parent = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+            parent_info = os.fstat(parent)
+            stopped = (parent_info.st_dev, parent_info.st_ino) == (
+                info.st_dev,
+                info.st_ino,
+            ) or parent_info.st_dev != device
+            if stopped:
+                os.close(parent)
+                break
+            opened.append(parent)
+            current = parent
+    except OSError:
+        pass
+    for extra in opened:
+        os.close(extra)
+    return output_parent, False
+
+
+def _open_created(parent: int, name: str) -> int:
+    """Open a directory just created and reject one swapped in before ``open``.
+
+    The inode is recorded before ``open``. A replacement, including an empty one,
+    is closed without chmod or unlink. Only the still-empty directory we created
+    is returned.
+    """
+    created = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    except BaseException:
+        if _same_directory(parent, name, created):
+            with suppress(OSError):
+                os.rmdir(name, dir_fd=parent)
+        raise
+    try:
+        current = os.fstat(descriptor)
+        if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != (
+            created.st_dev,
+            created.st_ino,
+        ):
             raise OSError(errno.ENOENT, "directory was replaced", name)
-        if os.listdir(f"/proc/self/fd/{descriptor}"):
+        if os.listdir(descriptor):
             raise OSError(errno.ENOTEMPTY, "directory was replaced", name)
+        if not _same_directory(parent, name, current):
+            raise OSError(errno.ENOENT, "directory was replaced", name)
     except BaseException:
         os.close(descriptor)
+        if _same_directory(parent, name, created):
+            with suppress(OSError):
+                os.rmdir(name, dir_fd=parent)
         raise
     return descriptor
+
+
+def open_output_parent(output: Path) -> int:
+    """Open ``output``'s parent without following a symlink and require a free name.
+
+    The caller closes the descriptor and may pass it to :func:`write_case`. A
+    symlinked parent raises ``OSError`` instead of being treated as a directory.
+    """
+    output = output.absolute()
+    name = output.name
+    if name in {"", ".", ".."} or "/" in name:
+        raise ValueError("Case directory name must be a single path component.")
+    if output.is_symlink():
+        raise FileExistsError(name)
+    descriptor = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+    except FileNotFoundError:
+        return descriptor
+    os.close(descriptor)
+    raise FileExistsError(name)
 
 
 def _rename_noreplace(
@@ -282,10 +365,10 @@ def _rename_noreplace(
 def write_case(output: Path, raw: bytes, report: Report, *, parent_fd: int | None = None) -> int:
     """Create a private case directory and return its O_RDONLY descriptor.
 
-    The caller closes the descriptor. The case is built inside a private staging
-    directory and published with one no-replace rename, so a directory placed at
-    the final name cannot be chmodded, overwritten, or cleaned up. ``parent_fd``
-    is an already-open ``O_DIRECTORY|O_NOFOLLOW`` descriptor and is not closed.
+    The caller closes the descriptor. The case is built under a private
+    same-filesystem directory other users cannot modify, then published into the
+    output parent with one no-replace rename. ``parent_fd`` is an already-open
+    ``O_DIRECTORY|O_NOFOLLOW`` descriptor and is not closed.
     """
     if report.provenance.sha256 != hashlib.sha256(
         raw
@@ -303,24 +386,28 @@ def write_case(output: Path, raw: bytes, report: Report, *, parent_fd: int | Non
         if parent_fd is None
         else parent_fd
     )
-    # Other writers can replace names in the output parent. Build the case inside
-    # a private staging directory and publish it with a cross-directory rename.
+    # Names in the output parent can be replaced. Stage under a directory other
+    # users cannot write, and bind the inode from before open so an empty
+    # replacement is not chmodded or filled.
+    anchor = parent
+    owns_anchor = False
     staging_root_name = f".mail-triage-{uuid4().hex}"
     staging_root: int | None = None
     case: int | None = None
     published = False
     try:
+        anchor, owns_anchor = _private_anchor(parent)
         try:
             os.stat(name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             pass
         else:
             raise FileExistsError(name)
-        os.mkdir(staging_root_name, mode=0o700, dir_fd=parent)
-        staging_root = _open_verified(parent, staging_root_name)
+        os.mkdir(staging_root_name, mode=0o700, dir_fd=anchor)
+        staging_root = _open_created(anchor, staging_root_name)
         os.fchmod(staging_root, 0o700)
         os.mkdir(name, mode=0o700, dir_fd=staging_root)
-        case = _open_verified(staging_root, name)
+        case = _open_created(staging_root, name)
         os.fchmod(case, 0o700)
         files = (
             ("original.eml", raw),
@@ -346,9 +433,11 @@ def write_case(output: Path, raw: bytes, report: Report, *, parent_fd: int | Non
         raise
     finally:
         if staging_root is not None:
-            if _same_directory(parent, staging_root_name, os.fstat(staging_root)):
+            if _same_directory(anchor, staging_root_name, os.fstat(staging_root)):
                 with suppress(OSError):
-                    os.rmdir(staging_root_name, dir_fd=parent)
+                    os.rmdir(staging_root_name, dir_fd=anchor)
             os.close(staging_root)
+        if owns_anchor:
+            os.close(anchor)
         if owns_parent:
             os.close(parent)

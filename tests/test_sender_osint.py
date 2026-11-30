@@ -453,6 +453,49 @@ def test_cli_mock_case_and_credential_redaction(tmp_path, monkeypatch, capsys):
     assert "output_unavailable" in capsys.readouterr().err
 
 
+def test_symlinked_output_parent_is_rejected_before_lookup(tmp_path, monkeypatch, capsys):
+    import io
+    import sys
+
+    import mail_triage.osint_cli as cli
+
+    raw = b"From: synthetic@sender.example\r\n\r\nsynthetic fixture only"
+    eml = tmp_path / "input.eml"
+    eml.write_bytes(raw)
+    cfg = tmp_path / "settings.json"
+    cfg.write_text(config().model_dump_json())
+    real = tmp_path / "real-parent"
+    real.mkdir()
+    linked = tmp_path / "linked-parent"
+    linked.symlink_to(real, target_is_directory=True)
+    calls = []
+
+    async def mocked(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("lookup must not run")
+
+    monkeypatch.setattr(cli, "lookup_sender", mocked)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"keys": {"local": KEY}})))
+    assert (
+        main(
+            [
+                "sender-osint",
+                str(eml),
+                "--config",
+                str(cfg),
+                "--out",
+                str(linked / "case"),
+                "--allow-egress",
+                "--secrets-stdin",
+            ]
+        )
+        == 2
+    )
+    assert calls == []
+    assert "output_unavailable" in capsys.readouterr().err
+    assert list(real.iterdir()) == []
+
+
 def test_missing_deleted_flag_rejected():
     item = attr()
     del item["deleted"]

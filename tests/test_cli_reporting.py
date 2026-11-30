@@ -246,6 +246,44 @@ def test_report_within_the_shared_budget_round_trips(tmp_path: Path) -> None:
     assert loaded.message.subject == report.message.subject
 
 
+def test_empty_staging_directory_swapped_before_open_is_not_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir(mode=0o755)
+    victim = parent / "empty-victim"
+    victim.mkdir()
+    os.chmod(victim, 0o755)
+    output = parent / "case"
+    raw = FIXTURE.read_bytes()
+    report = build_report(raw, "synthetic.eml")
+    real_open = os.open
+    real_rename = os.rename
+
+    def opened(
+        path: str | os.PathLike[str],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        name = os.fsdecode(path)
+        if dir_fd is not None and name.startswith(".mail-triage-"):
+            directory = Path(f"/proc/self/fd/{dir_fd}")
+            real_rename(directory / name, parent / "aside-root")
+            real_rename(victim, directory / name)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", opened)
+    with pytest.raises(OSError, match="replaced"):
+        write_case(output, raw, report)
+    swapped = next(tmp_path.rglob(".mail-triage-*"))
+    assert swapped.stat().st_mode & 0o777 == 0o755
+    assert list(swapped.iterdir()) == []
+    assert not output.exists()
+    assert not any(path.name == "original.eml" for path in tmp_path.rglob("original.eml"))
+
+
 def test_swapped_case_directory_is_not_published_into(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

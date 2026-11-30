@@ -11,7 +11,7 @@ import sys
 from mail_triage.cli import build_report
 from mail_triage.connector_cli import _json
 from mail_triage.ingest import IngestError, read_eml
-from mail_triage.reporting import write_case
+from mail_triage.reporting import open_output_parent, write_case
 from mail_triage.schemas import Check, Limits
 from mail_triage.sender_osint import OsintConfig, OsintCredentials, OsintEvidence, lookup_sender
 from mail_triage.transport import ConnectorError
@@ -45,6 +45,7 @@ def apply_osint(report: object, evidence: OsintEvidence) -> None:
 
 
 def osint_main(args: argparse.Namespace) -> int:
+    parent: int | None = None
     try:
         if not args.allow_egress or not args.secrets_stdin:
             raise ConnectorError("explicit_egress_and_stdin_required")
@@ -53,9 +54,11 @@ def osint_main(args: argparse.Namespace) -> int:
         )
         raw = read_eml(args.input, Limits())
         report = build_report(raw, args.input.name)
-        # Reject existing destinations before any query. write_case repeats no-clobber checks.
-        if args.out.exists() or args.out.is_symlink() or not args.out.parent.is_dir():
-            raise ConnectorError("output_unavailable")
+        # A symlinked parent is not a directory. Reject it before any MISP query.
+        try:
+            parent = open_output_parent(args.out)
+        except (OSError, ValueError, FileExistsError):
+            raise ConnectorError("output_unavailable") from None
         secrets = sys.stdin.read(16385)
         if len(secrets.encode()) > 16384:
             raise ConnectorError("credentials_rejected")
@@ -69,7 +72,7 @@ def osint_main(args: argparse.Namespace) -> int:
             )
         )
         apply_osint(report, evidence)
-        os.close(write_case(args.out, raw, report))
+        os.close(write_case(args.out, raw, report, parent_fd=parent))
     except ConnectorError as exc:
         print(json.dumps({"error": exc.code}), file=sys.stderr)
         return 2
@@ -82,6 +85,9 @@ def osint_main(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print(json.dumps({"error": "cancelled"}), file=sys.stderr)
         return 130
+    finally:
+        if parent is not None:
+            os.close(parent)
     print(
         json.dumps(
             {

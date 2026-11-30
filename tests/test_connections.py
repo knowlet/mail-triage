@@ -179,7 +179,7 @@ def test_service_timeout_is_partial_preserves_bytes_and_intent_and_runs_other_st
     assert DEMO_TOKEN not in (tmp_path / "case" / "connectors.json").read_text()
 
 
-@pytest.mark.parametrize("kind", ["directory", "symlink", "missing_parent"])
+@pytest.mark.parametrize("kind", ["directory", "symlink", "missing_parent", "parent_symlink"])
 def test_output_conflicts_fail_before_graph_requests(tmp_path, kind):
     calls = []
     output = tmp_path / "case"
@@ -188,6 +188,13 @@ def test_output_conflicts_fail_before_graph_requests(tmp_path, kind):
         output.mkdir()
     elif kind == "symlink":
         output.symlink_to(tmp_path / "absent")
+    elif kind == "parent_symlink":
+        real = tmp_path / "real-parent"
+        real.mkdir()
+        linked = tmp_path / "linked-parent"
+        linked.symlink_to(real, target_is_directory=True)
+        output = linked / "case"
+        code = "output_parent_missing"
     else:
         output = tmp_path / "absent" / "case"
         code = "output_parent_missing"
@@ -1041,6 +1048,153 @@ def test_readback_restores_report_removed_by_an_interrupted_publish(tmp_path: Pa
     assert not (case / backup).exists()
 
 
+def test_recovery_renames_backup_over_the_live_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = tmp_path / "case"
+    execute(case)
+    original_json = (case / "report.json").read_bytes()
+    original_html = (case / "report.html").read_bytes()
+    (case / "report.json").write_bytes(original_json + b"\n")
+    (case / "report.html").write_bytes(original_html + b"\n")
+    backup_json = ".backup-" + "ab" * 16
+    backup_html = ".backup-" + "cd" * 16
+    (case / backup_json).write_bytes(original_json)
+    (case / backup_html).write_bytes(original_html)
+    (case / "publish-journal.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "name": "report.json",
+                        "backup": backup_json,
+                        "staged": None,
+                        "existed": True,
+                    },
+                    {
+                        "name": "report.html",
+                        "backup": backup_html,
+                        "staged": None,
+                        "existed": True,
+                    },
+                ],
+            }
+        )
+    )
+    removed: list[str] = []
+    present: list[bool] = []
+    real_unlink = os.unlink
+    real_rename = os.rename
+
+    def unlink(path: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
+        name = os.fsdecode(path)
+        if name in {"report.json", "report.html"}:
+            removed.append(name)
+        if dir_fd is None:
+            real_unlink(path)
+        else:
+            real_unlink(path, dir_fd=dir_fd)
+
+    def rename(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        dst_name = os.fsdecode(dst)
+        if dst_name in {"report.json", "report.html"} and dst_dir_fd is not None:
+            try:
+                os.stat(dst, dir_fd=dst_dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                present.append(False)
+            else:
+                present.append(True)
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(os, "rename", rename)
+    asyncio.run(
+        resume_assemblyline_case(
+            polling_settings(max_polls=1),
+            credentials(),
+            case=case,
+            inner=demo_transport(FIXTURE.read_bytes(), []),
+        )
+    )
+    assert removed == []
+    assert present and all(present)
+    assert (case / "report.json").is_file()
+    assert (case / "report.html").is_file()
+
+
+def test_orphan_backup_is_removed_when_no_journal_remains(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    execute(case)
+    backup = case / (".backup-" + "ef" * 16)
+    backup.write_bytes(b"orphan-backup")
+    asyncio.run(
+        resume_assemblyline_case(
+            polling_settings(max_polls=1),
+            credentials(),
+            case=case,
+            inner=demo_transport(FIXTURE.read_bytes(), []),
+        )
+    )
+    assert not backup.exists()
+    assert (case / "report.json").is_file()
+    assert (case / "report.html").is_file()
+    assert list(case.glob(".backup-*")) == []
+
+
+def test_readback_keeps_a_cancelled_successful_review_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mail_triage import connections
+    from mail_triage.model_adapter import configured_review as real_review
+
+    cancel = asyncio.Event()
+
+    async def review(*args: object, **kwargs: object) -> object:
+        result = await real_review(*args, **kwargs)
+        cancel.set()
+        return result
+
+    monkeypatch.setattr(connections, "configured_review", review)
+    output = tmp_path / "case"
+    result = asyncio.run(
+        ingest_graph_case(
+            demo_settings(),
+            credentials(),
+            message_id=DEMO_MESSAGE_ID,
+            attachment_id=DEMO_ATTACHMENT_ID,
+            output=output,
+            inner=demo_transport(FIXTURE.read_bytes(), []),
+            cancel=cancel,
+        )
+    )
+    assert result.cancelled is True
+    assert result.status == "PARTIAL"
+    assert result.model.status == "OBSERVED"
+    calls: list[dict[str, object]] = [
+        {"path": "/api/v4/submission/is_completed/synthetic-submission/"}
+    ]
+    analysis = asyncio.run(
+        resume_assemblyline_case(
+            polling_settings(),
+            credentials(),
+            case=output,
+            inner=demo_transport(FIXTURE.read_bytes(), calls),
+        )
+    )
+    assert analysis.status == "COMPLETED"
+    saved = ConnectorRun.model_validate_json((output / "connectors.json").read_bytes())
+    assert saved.cancelled is True
+    assert saved.status == "PARTIAL"
+    assert saved.model.status == "OBSERVED"
+
+
 def _snapshot(directory: int) -> tuple[bytes, bytes]:
     def slurp(name: str) -> bytes:
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
@@ -1235,8 +1389,10 @@ def test_ingest_keeps_writes_on_the_created_directory_inode(
     output = tmp_path / "case"
     held = tmp_path / "held"
 
-    def swap_after_create(path: Path, raw: bytes, report: Report) -> int:
-        descriptor = write_case(path, raw, report)
+    def swap_after_create(
+        path: Path, raw: bytes, report: Report, *, parent_fd: int | None = None
+    ) -> int:
+        descriptor = write_case(path, raw, report, parent_fd=parent_fd)
         os.rename(path, held)
         path.mkdir()
         return descriptor

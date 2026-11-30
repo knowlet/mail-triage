@@ -28,7 +28,13 @@ from mail_triage.graph_ingest import GraphAdapter, GraphAttachmentMetadata, Grap
 from mail_triage.ingest import IngestError, ResourceLimitError, read_in_directory
 from mail_triage.model_adapter import ModelConfig, configured_review
 from mail_triage.model_workflow import ModelReview
-from mail_triage.reporting import ReportLimitError, render_html, report_json_bytes, write_case
+from mail_triage.reporting import (
+    ReportLimitError,
+    open_output_parent,
+    render_html,
+    report_json_bytes,
+    write_case,
+)
 from mail_triage.schemas import Check, Limits, Report
 from mail_triage.service_adapters import (
     AssemblylineAdapter,
@@ -265,6 +271,24 @@ def _read_small(directory: int, name: str) -> bytes | None:
         os.close(descriptor)
 
 
+def _sweep_orphan_backups(directory: int) -> None:
+    """Remove backups left after the journal was deleted and before cleanup finished."""
+    removed = False
+    for name in os.listdir(directory):
+        if _BACKUP_NAME.fullmatch(name) is None:
+            continue
+        try:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            continue
+        os.unlink(name, dir_fd=directory)
+        removed = True
+    if removed:
+        os.fsync(directory)
+
+
 def _recover_publish(directory: int) -> None:
     """Finish or undo an interrupted snapshot publish before the case is read.
 
@@ -274,6 +298,7 @@ def _recover_publish(directory: int) -> None:
     """
     raw = _read_small(directory, _PUBLISH_JOURNAL)
     if raw is None:
+        _sweep_orphan_backups(directory)
         return
     entries = _journal_entries(raw)
     for entry in reversed(entries):
@@ -290,7 +315,8 @@ def _recover_publish(directory: int) -> None:
                 if (current.st_dev, current.st_ino) == (previous.st_dev, previous.st_ino):
                     os.unlink(backup, dir_fd=directory)
                 else:
-                    os.unlink(name, dir_fd=directory)
+                    # Replace the live name in one rename. Unlinking it first would
+                    # leave the report missing if the process dies before the rename.
                     os.rename(backup, name, src_dir_fd=directory, dst_dir_fd=directory)
         elif not existed and _exists(directory, name):
             os.unlink(name, dir_fd=directory)
@@ -471,7 +497,12 @@ def _run_status(
     sublime: ConnectorResult,
     model: ModelReview,
     analysis: PollingReport | None,
+    *,
+    cancelled: bool = False,
 ) -> Literal["COMPLETED", "PARTIAL"]:
+    # A cancelled run stays partial even when every stage result succeeded.
+    if cancelled:
+        return "PARTIAL"
     if "ERROR" in (assemblyline.status, sublime.status, model.status):
         return "PARTIAL"
     if (
@@ -645,7 +676,9 @@ async def resume_assemblyline_case(
         report.reputation.assemblyline = _analysis_check(receipt, analysis)
         if run is not None:
             run.assemblyline_analysis = analysis
-            run.status = _run_status(receipt, run.sublime, run.model, analysis)
+            run.status = _run_status(
+                receipt, run.sublime, run.model, analysis, cancelled=run.cancelled
+            )
         # Reject an unreadable or oversized snapshot before replacing any file.
         report_bytes = report_json_bytes(report)
         html_bytes = render_html(report).encode()
@@ -685,10 +718,41 @@ async def ingest_graph_case(
         raise ConnectorError("egress_not_authorized")
     if cancel is not None and cancel.is_set():
         raise ConnectorError("cancelled")
-    if output.exists() or output.is_symlink():
-        raise ConnectorError("output_already_exists")
-    if not output.parent.is_dir():
-        raise ConnectorError("output_parent_missing")
+    # Open the real parent before any network call. A symlink is not a directory.
+    try:
+        parent = open_output_parent(output)
+    except FileExistsError:
+        raise ConnectorError("output_already_exists") from None
+    except (OSError, ValueError):
+        raise ConnectorError("output_parent_missing") from None
+    try:
+        return await _ingest_with_parent(
+            settings,
+            credentials,
+            message_id=message_id,
+            attachment_id=attachment_id,
+            output=output,
+            allow_egress=allow_egress,
+            inner=inner,
+            cancel=cancel,
+            parent=parent,
+        )
+    finally:
+        os.close(parent)
+
+
+async def _ingest_with_parent(
+    settings: ConnectorSettings,
+    credentials: ExplicitCredentials,
+    *,
+    message_id: str,
+    attachment_id: str,
+    output: Path,
+    allow_egress: bool,
+    inner: httpx.MockTransport | None,
+    cancel: asyncio.Event | None,
+    parent: int,
+) -> ConnectorRun:
     for enabled, secret in (
         (settings.graph.enabled, credentials.graph_token),
         (settings.assemblyline.enabled, credentials.assemblyline_key),
@@ -735,7 +799,7 @@ async def ingest_graph_case(
     ]
     # Preserve bytes before any POST. A later timeout leaves the case and intent records intact.
     # Keep the creation fd. Reopening the path would accept a directory that replaced it.
-    case_directory = write_case(output, bundle.original, report)
+    case_directory = write_case(output, bundle.original, report, parent_fd=parent)
     async with _case_directory(output, cancel, directory=case_directory) as directory:
         _publish(
             directory,
@@ -827,9 +891,7 @@ async def ingest_graph_case(
         # still a property of the run, not a claim that the model did not run.
         if cancel is not None and cancel.is_set():
             cancelled_run = True
-        status = _run_status(assemblyline, sublime, model, analysis)
-        if cancelled_run and status == "COMPLETED":
-            status = "PARTIAL"
+        status = _run_status(assemblyline, sublime, model, analysis, cancelled=cancelled_run)
         run = ConnectorRun(
             execution_mode=mode,
             status=status,
