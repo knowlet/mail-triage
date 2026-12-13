@@ -539,7 +539,8 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
         for entry in entries:
             saved_backup = entry["backup"]
             if isinstance(saved_backup, str):
-                with suppress(FileNotFoundError):
+                # The snapshot is committed. Recovery sweeps any leftover backup.
+                with suppress(OSError):
                     os.unlink(saved_backup, dir_fd=directory)
     finally:
         for temporary, _name in staged:

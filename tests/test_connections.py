@@ -1515,7 +1515,7 @@ def test_publish_interruption_keeps_report_files_on_one_generation(
         if state["capture"] is False and name == "publish-journal.json" and interrupt == "journal":
             raise OSError(errno.EIO, "interrupt-journal")
         if state["capture"] is False and name.startswith(".backup-") and interrupt == "backup":
-            raise OSError(errno.EIO, "interrupt-backup")
+            raise KeyboardInterrupt("interrupt-backup")
         if dir_fd is None:
             real_unlink(path)
         else:
@@ -1538,7 +1538,8 @@ def test_publish_interruption_keeps_report_files_on_one_generation(
     monkeypatch.setattr(os, "unlink", unlink)
     monkeypatch.setattr(os, "fsync", fsync)
     monkeypatch.setattr(connections, "_recover_publish", recover)
-    with pytest.raises(OSError, match="interrupt-"):
+    interruption = KeyboardInterrupt if interrupt == "backup" else OSError
+    with pytest.raises(interruption, match="interrupt-"):
         asyncio.run(
             resume_assemblyline_case(
                 polling_settings(max_polls=1),
@@ -1792,3 +1793,48 @@ def test_sigint_during_model_review_is_not_a_completed_run(
     assert saved["cancelled"] is True
     assert saved["model"]["status"] == "OBSERVED"
     assert saved["model"]["reason"] != "Skipped after cancellation."
+
+
+def test_committed_readback_succeeds_when_backup_cleanup_temporarily_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = tmp_path / "case"
+    execute(case)
+    before = (case / "report.json").read_bytes()
+    original_unlink = os.unlink
+    failed: list[str] = []
+
+    def unlink(path: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
+        name = os.fsdecode(path)
+        if name.startswith(".backup-") and not failed:
+            failed.append(name)
+            raise OSError(errno.EIO, "temporary backup cleanup failure")
+        original_unlink(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as temporary:
+        temporary.setattr(os, "unlink", unlink)
+        asyncio.run(
+            resume_assemblyline_case(
+                polling_settings(max_polls=1),
+                credentials(),
+                case=case,
+                inner=demo_transport(FIXTURE.read_bytes(), []),
+            )
+        )
+
+    assert len(failed) == 1
+    assert (case / failed[0]).exists()
+    assert not (case / "publish-journal.json").exists()
+    after = (case / "report.json").read_bytes()
+    assert after != before
+    reason = Report.model_validate_json(after).reputation.assemblyline.reason
+    assert reason in (case / "report.html").read_text()
+    asyncio.run(
+        resume_assemblyline_case(
+            polling_settings(max_polls=1),
+            credentials(),
+            case=case,
+            inner=demo_transport(FIXTURE.read_bytes(), []),
+        )
+    )
+    assert not (case / failed[0]).exists()
