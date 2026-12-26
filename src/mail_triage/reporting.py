@@ -228,8 +228,11 @@ def _write_private(directory: int, name: str, contents: bytes) -> None:
 
 
 def _discard_children(directory: int) -> None:
-    for name in os.listdir(f"/proc/self/fd/{directory}"):
-        os.unlink(name, dir_fd=directory)
+    # Only remove leaves in an already-owned directory. An unexpected nested
+    # directory must not prevent cleanup of the other leaves or be traversed.
+    for name in os.listdir(directory):
+        with suppress(OSError):
+            os.unlink(name, dir_fd=directory)
 
 
 def _same_directory(parent: int, name: str, identity: os.stat_result) -> bool:
@@ -494,6 +497,8 @@ def write_case(
     staging_root_name = f".mail-triage-{uuid4().hex}"
     staging_root: int | None = None
     case: int | None = None
+    generation: str | None = None
+    generated: int | None = None
     published = False
     try:
         if anchor_fd is None:
@@ -515,14 +520,13 @@ def write_case(
         html_bytes = render_html(report).encode("utf-8")
         generation = f".report-{uuid4().hex}"
         os.mkdir(generation, mode=0o700, dir_fd=case)
+        # Hold this inode through publish or rollback. The generation is a
+        # directory, not another leaf in the case's cleanup list.
         generated = _open_created(case, generation)
-        try:
-            os.fchmod(generated, 0o700)
-            _write_private(generated, "report.json", payload)
-            _write_private(generated, "report.html", html_bytes)
-            os.fsync(generated)
-        finally:
-            os.close(generated)
+        os.fchmod(generated, 0o700)
+        _write_private(generated, "report.json", payload)
+        _write_private(generated, "report.html", html_bytes)
+        os.fsync(generated)
         _write_private(case, "report-view", (generation + "\n").encode())
         os.symlink(generation, ".report-current", dir_fd=case)
         os.symlink(".report-current/report.json", "report.json", dir_fd=case)
@@ -530,6 +534,8 @@ def write_case(
         _write_private(case, "original.eml", raw)
         os.fsync(case)
         os.fsync(staging_root)
+        if not _same_directory(case, generation, os.fstat(generated)):
+            raise OSError(errno.ENOENT, "report generation was replaced", generation)
         _rename_noreplace(staging_root, name, parent, name, expect=os.fstat(case))
         published = True
         os.fsync(parent)
@@ -537,6 +543,13 @@ def write_case(
     except BaseException:
         if case is not None and not published and staging_root is not None:
             if _same_directory(staging_root, name, os.fstat(case)):
+                if (
+                    generation is not None
+                    and generated is not None
+                    and _same_directory(case, generation, os.fstat(generated))
+                ):
+                    _drop_directory(case, generation, generated)
+                    generated = None
                 _drop_directory(staging_root, name, case)
             else:
                 os.close(case)
@@ -544,6 +557,8 @@ def write_case(
             os.close(case)
         raise
     finally:
+        if generated is not None:
+            os.close(generated)
         if staging_root is not None:
             if _same_directory(anchor, staging_root_name, os.fstat(staging_root)):
                 with suppress(OSError):

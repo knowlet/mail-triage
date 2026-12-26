@@ -439,3 +439,135 @@ def test_installed_wheel_connect_demo_loads_packaged_fixture(tmp_path: Path) -> 
     assert completed.returncode == 0, completed.stderr
     records = json.loads((output / "mock-requests.json").read_text())
     assert records and records[0]["method"] == "GET"
+
+
+@pytest.mark.parametrize("interrupt", ["report", "original", "cancel", "publish"])
+def test_failed_case_write_cleans_own_generation_and_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: str
+) -> None:
+    from mail_triage import reporting
+
+    raw = FIXTURE.read_bytes()
+    report = build_report(raw, "synthetic.eml")
+    output = tmp_path / "case"
+    real_write = reporting._write_private
+    real_rename = reporting._rename_noreplace
+
+    def write(directory: int, name: str, contents: bytes) -> None:
+        real_write(directory, name, contents)
+        if (interrupt, name) in {("report", "report.html"), ("original", "original.eml")}:
+            raise OSError(errno.EIO, "interrupted staged case")
+        if interrupt == "cancel" and name == "original.eml":
+            raise KeyboardInterrupt("cancelled staged case")
+
+    def rename(
+        source_dir: int, source: str, dest_dir: int, dest: str, *, expect: os.stat_result
+    ) -> None:
+        if interrupt == "publish":
+            # Simulate a competing publisher only after all staged bytes exist.
+            os.mkdir(dest, mode=0o700, dir_fd=dest_dir)
+            (output / "keep-me").write_bytes(b"existing case")
+        real_rename(source_dir, source, dest_dir, dest, expect=expect)
+
+    monkeypatch.setattr(reporting, "_write_private", write)
+    monkeypatch.setattr(reporting, "_rename_noreplace", rename)
+    expected = KeyboardInterrupt if interrupt == "cancel" else OSError
+    with pytest.raises(expected):
+        write_case(output, raw, report)
+
+    if interrupt == "publish":
+        assert (output / "keep-me").read_bytes() == b"existing case"
+        assert list(output.iterdir()) == [output / "keep-me"]
+    else:
+        assert not output.exists()
+    assert not list(tmp_path.glob(".mail-triage-*"))
+    assert not list(tmp_path.rglob("original.eml"))
+    assert not list(tmp_path.rglob("report.json"))
+
+
+@pytest.mark.parametrize("replacement", ["directory", "symlink"])
+def test_staged_report_generation_replaced_before_publish_is_not_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str
+) -> None:
+    from mail_triage import reporting
+
+    raw = FIXTURE.read_bytes()
+    report = build_report(raw, "synthetic.eml")
+    output = tmp_path / "case"
+    victim = tmp_path / "victim"
+    victim.mkdir(mode=0o700)
+    (victim / "keep-me").write_bytes(b"unrelated")
+    (victim / "report.json").write_bytes(b'{"unrelated":true}')
+    real_write = reporting._write_private
+
+    def write(directory: int, name: str, contents: bytes) -> None:
+        real_write(directory, name, contents)
+        if name == "original.eml":
+            # Even a same-name replacement must never become this case's
+            # report generation, or be recursively removed during rollback.
+            case = Path(f"/proc/self/fd/{directory}")
+            generation = (case / "report-view").read_text().strip()
+            os.rename(case / generation, tmp_path / "aside-generation")
+            if replacement == "directory":
+                os.rename(victim, case / generation)
+            else:
+                (case / generation).symlink_to(victim, target_is_directory=True)
+
+    monkeypatch.setattr(reporting, "_write_private", write)
+    with pytest.raises(OSError, match="generation"):
+        write_case(output, raw, report)
+    assert not output.exists()
+    kept = next(tmp_path.rglob("keep-me"))
+    assert kept.read_bytes() == b"unrelated"
+    assert (kept.parent / "report.json").read_bytes() == b'{"unrelated":true}'
+    assert (tmp_path / "aside-generation" / "report.html").is_file()
+
+
+def test_directory_iteration_order_cannot_leave_the_original_in_a_failed_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mail_triage import reporting
+
+    raw = FIXTURE.read_bytes()
+    output = tmp_path / "case"
+    real_listdir = os.listdir
+    real_write = reporting._write_private
+
+    def listdir(path: object) -> list[str]:
+        # Directory iteration order is unspecified. Put the generation first,
+        # exactly as a filesystem is free to do.
+        return sorted(real_listdir(path))  # type: ignore[arg-type]
+
+    def write(directory: int, name: str, contents: bytes) -> None:
+        real_write(directory, name, contents)
+        if name == "original.eml":
+            raise OSError(errno.EIO, "interrupted")
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    monkeypatch.setattr(reporting, "_write_private", write)
+    with pytest.raises(OSError, match="interrupted"):
+        write_case(output, raw, build_report(raw, "synthetic.eml"))
+    assert not list(tmp_path.rglob("original.eml"))
+    assert not list(tmp_path.glob(".mail-triage-*"))
+
+
+def test_failure_after_publication_does_not_delete_the_published_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = FIXTURE.read_bytes()
+    output = tmp_path / "case"
+    report = build_report(raw, "synthetic.eml")
+    real_fsync = os.fsync
+
+    def fsync(descriptor: int) -> None:
+        real_fsync(descriptor)
+        if output.exists() and os.path.samestat(os.fstat(descriptor), tmp_path.stat()):
+            raise OSError(errno.EIO, "publication sync error")
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    with pytest.raises(OSError, match="publication sync error"):
+        write_case(output, raw, report)
+    assert (output / "original.eml").read_bytes() == raw
+    assert read_report(output / "report.json").provenance.sha256 == report.provenance.sha256
+    assert (output / "report.html").is_file()
+    assert not list(tmp_path.glob(".mail-triage-*"))
