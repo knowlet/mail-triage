@@ -401,23 +401,51 @@ _REPORT_PAIR = ("report.json", "report.html")
 _GENERATION_NAME = re.compile(r"\.report-[0-9a-f]{32}")
 
 
-def _write_report_generation(directory: int, payload: dict[str, bytes]) -> str:
-    """Write one complete report pair into a directory readers do not reference yet."""
+def _discard_unpublished_generation(
+    directory: int, name: str, generated: int, temporary: str | None = None
+) -> None:
+    """Discard only our known files in a still-named, never-published generation."""
+    identity = os.fstat(generated)
+    if not reporting._same_directory(directory, name, identity):
+        return
+    for filename in (*_REPORT_PAIR, temporary):
+        if filename is not None:
+            with suppress(OSError):
+                os.unlink(filename, dir_fd=generated)
+    if reporting._same_directory(directory, name, identity):
+        with suppress(OSError):
+            os.rmdir(name, dir_fd=directory)
+            os.fsync(directory)
+
+
+def _verify_report_generation(directory: int, name: str, generated: int) -> None:
+    if not reporting._same_directory(directory, name, os.fstat(generated)):
+        raise OSError(errno.ENOENT, "report generation was replaced", name)
+
+
+def _write_report_generation(directory: int, payload: dict[str, bytes]) -> tuple[str, int]:
+    """Stage one complete pair and transfer ownership of the directory fd."""
     name = f".report-{uuid4().hex}"
     os.mkdir(name, 0o700, dir_fd=directory)
-    generated = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    generated = reporting._open_created(directory, name)
+    temporary: str | None = None
     try:
         os.fchmod(generated, 0o700)
         for filename in _REPORT_PAIR:
             temporary = _create_temp(generated, payload[filename])
             os.rename(temporary, filename, src_dir_fd=generated, dst_dir_fd=generated)
+            temporary = None
         os.fsync(generated)
+        os.fsync(directory)
+        _verify_report_generation(directory, name, generated)
     except BaseException:
-        os.close(generated)
+        try:
+            with suppress(OSError):
+                _discard_unpublished_generation(directory, name, generated, temporary)
+        finally:
+            os.close(generated)
         raise
-    os.close(generated)
-    os.fsync(directory)
-    return name
+    return name, generated
 
 
 def _point_report_current(directory: int, generation: str) -> None:
@@ -469,6 +497,8 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
     _recover_publish(directory)
     staged: list[tuple[str, str]] = []
     generation: str | None = None
+    generated: int | None = None
+    generation_may_be_visible = False
     try:
         report_payload = {name: contents for name, contents in files if name in _REPORT_PAIR}
         rest = [(name, contents) for name, contents in files if name not in _REPORT_PAIR]
@@ -487,7 +517,7 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
                     report_payload[filename] = read_case_report_file(
                         directory, filename, reporting.MAX_REPORT_BYTES
                     )
-            generation = _write_report_generation(directory, report_payload)
+            generation, generated = _write_report_generation(directory, report_payload)
             rest.append(("report-view", (generation + "\n").encode()))
         prepared: list[tuple[str, str, bool, str]] = []
         for name, contents in rest:
@@ -523,6 +553,8 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
                         "existed": existed,
                     }
                 )
+        if generation is not None and generated is not None:
+            _verify_report_generation(directory, generation, generated)
         _write_journal(directory, entries)
         for entry in entries:
             backup = entry["backup"]
@@ -538,13 +570,24 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
         # can then restore one generation instead of skipping a missing backup.
         os.fsync(directory)
         for temporary, name, _existed, _backup in prepared:
+            if name == "report-view":
+                # The marker itself exposes the generation name to readers.
+                generation_may_be_visible = True
             os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
         os.fsync(directory)
-        if generation is not None:
+        if generation is not None and generated is not None:
+            _verify_report_generation(directory, generation, generated)
+            # A failing pointer update may already have exposed its target.
+            # Keep such generations available to readers even after rollback.
+            generation_may_be_visible = True
             _point_report_current(directory, generation)
             _link_public_reports(directory)
+            _verify_report_generation(directory, generation, generated)
     except BaseException:
         _recover_publish(directory)
+        if generation is not None and generated is not None and not generation_may_be_visible:
+            with suppress(OSError):
+                _discard_unpublished_generation(directory, generation, generated)
         raise
     else:
         # The new snapshot is already synced. Drop the journal and make that
@@ -559,6 +602,8 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
                 with suppress(OSError):
                     os.unlink(saved_backup, dir_fd=directory)
     finally:
+        if generated is not None:
+            os.close(generated)
         for temporary, _name in staged:
             with suppress(OSError):
                 os.unlink(temporary, dir_fd=directory)
