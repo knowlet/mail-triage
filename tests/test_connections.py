@@ -1066,9 +1066,17 @@ def test_backup_links_are_synced_before_live_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events: list[tuple[str, object]] = []
+    case = tmp_path / "case"
     real_link = os.link
     real_rename = os.rename
     real_fsync = os.fsync
+
+    def in_case(descriptor: int | None) -> bool:
+        if descriptor is None or not case.exists():
+            return False
+        current = os.fstat(descriptor)
+        expected = case.stat()
+        return (current.st_dev, current.st_ino) == (expected.st_dev, expected.st_ino)
 
     def link(
         src: str | os.PathLike[str],
@@ -1078,7 +1086,8 @@ def test_backup_links_are_synced_before_live_replacement(
         dst_dir_fd: int | None = None,
         follow_symlinks: bool = True,
     ) -> None:
-        events.append(("link", os.fsdecode(src)))
+        if in_case(src_dir_fd) and in_case(dst_dir_fd):
+            events.append(("link", os.fsdecode(src)))
         real_link(
             src,
             dst,
@@ -1094,17 +1103,18 @@ def test_backup_links_are_synced_before_live_replacement(
         src_dir_fd: int | None = None,
         dst_dir_fd: int | None = None,
     ) -> None:
-        events.append(("rename", os.fsdecode(dst)))
+        if in_case(dst_dir_fd):
+            events.append(("rename", os.fsdecode(dst)))
         real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     def fsync(descriptor: int) -> None:
-        events.append(("fsync", stat.S_ISDIR(os.fstat(descriptor).st_mode)))
+        if in_case(descriptor):
+            events.append(("fsync", True))
         real_fsync(descriptor)
 
     monkeypatch.setattr(os, "link", link)
     monkeypatch.setattr(os, "rename", rename)
     monkeypatch.setattr(os, "fsync", fsync)
-    case = tmp_path / "case"
     execute(case)
     events.clear()
     asyncio.run(
@@ -1119,8 +1129,9 @@ def test_backup_links_are_synced_before_live_replacement(
     live = next(
         index for index, event in enumerate(events) if event[0] == "rename" and event[1] in linked
     )
-    links = [index for index, event in enumerate(events) if event[0] == "link" and index < live]
-    assert links
+    links = [index for index, event in enumerate(events) if event[0] == "link"]
+    assert {".report-current", "report.json", "report.html"} <= linked
+    assert links and max(links) < live
     assert any(
         event[0] == "fsync" and event[1] and max(links) < index < live
         for index, event in enumerate(events)
@@ -1318,6 +1329,78 @@ def test_rollback_restores_the_report_pointer_before_dropping_the_journal(
     assert (case / "report.json").read_bytes() == old_json
     assert (case / "report.html").read_bytes() == old_html
     assert (case / "connectors.json").read_bytes() == old_connectors
+
+
+@pytest.mark.parametrize("interruption", ["first-link", "second-link", "journal"])
+def test_legacy_report_migration_rolls_back_public_files_and_pointer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str
+) -> None:
+    from mail_triage import connections, reporting
+
+    case = tmp_path / "case"
+    case.mkdir()
+    old = {"report.json": b"old json", "report.html": b"old html", "connectors.json": b"old"}
+    new = {"report.json": b"new json", "report.html": b"new html", "connectors.json": b"new"}
+    for name, contents in old.items():
+        (case / name).write_bytes(contents)
+    (case / "original.eml").write_bytes(b"original")
+    real_rename = os.rename
+    real_unlink = os.unlink
+    interrupted = False
+
+    def rename(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal interrupted
+        target = {"first-link": "report.json", "second-link": "report.html"}.get(interruption)
+        if (
+            not interrupted
+            and os.fsdecode(src).startswith(".report-public-")
+            and os.fsdecode(dst) == target
+        ):
+            interrupted = True
+            raise OSError(errno.EIO, "legacy migration interrupted")
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    def unlink(path: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
+        nonlocal interrupted
+        if (
+            not interrupted
+            and interruption == "journal"
+            and os.fsdecode(path) == "publish-journal.json"
+        ):
+            interrupted = True
+            raise OSError(errno.EIO, "legacy migration interrupted")
+        real_unlink(path, dir_fd=dir_fd)
+
+    descriptor = os.open(case, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "rename", rename)
+            scoped.setattr(os, "unlink", unlink)
+            with pytest.raises(OSError, match="legacy migration interrupted"):
+                connections._publish(descriptor, list(new.items()))
+        assert interrupted
+        connections._recover_publish(descriptor)
+        connections._recover_publish(descriptor)
+        assert not (case / ".report-current").is_symlink()
+        assert not (case / "report-view").exists()
+        assert not (case / "publish-journal.json").exists()
+        for name, contents in old.items():
+            assert not (case / name).is_symlink()
+            assert (case / name).read_bytes() == contents
+        for name in ("report.json", "report.html"):
+            assert reporting.read_case_report_file(descriptor, name, 1024) == old[name]
+        assert (case / "original.eml").read_bytes() == b"original"
+        connections._publish(descriptor, list(new.items()))
+        for name, contents in new.items():
+            assert (case / name).read_bytes() == contents
+    finally:
+        os.close(descriptor)
 
 
 def test_readback_updates_legacy_public_report_files(tmp_path: Path) -> None:

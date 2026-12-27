@@ -150,6 +150,7 @@ _SNAPSHOT_FILES = frozenset(
         "connectors.json",
         "graph-provenance.json",
         "report-view",
+        ".report-current",
         "report.html",
         "report.json",
         "wrapper.eml",
@@ -508,11 +509,26 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
             }
             for temporary, name, existed, backup in prepared
         ]
+        # Legacy cases have regular public report files and no current pointer.
+        # Journal these names before switching either, so recovery also restores
+        # the first migration if publication is interrupted.
+        if generation is not None:
+            for name in (".report-current", *_REPORT_PAIR):
+                existed = _exists(directory, name)
+                entries.append(
+                    {
+                        "name": name,
+                        "backup": f".backup-{uuid4().hex}" if existed else None,
+                        "staged": None,
+                        "existed": existed,
+                    }
+                )
         _write_journal(directory, entries)
-        for _temporary, name, existed, backup in prepared:
-            if existed:
+        for entry in entries:
+            backup = entry["backup"]
+            if isinstance(backup, str):
                 os.link(
-                    name,
+                    str(entry["name"]),
                     backup,
                     src_dir_fd=directory,
                     dst_dir_fd=directory,
