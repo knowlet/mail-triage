@@ -19,13 +19,15 @@ from mail_triage.schemas import Check, Limits, Report
 _RENAME_NOREPLACE = 1
 _RENAMEAT2: Callable[..., int] | None = None
 
-# Readers and writers share this budget. A larger file can be stored only if the
-# reader will accept it; 8 MiB is the case-report ceiling.
+# Readers and writers share a budget for each representation. HTML escapes
+# fields and embeds the full typed JSON in addition to its visible sections,
+# so its encoded size can be considerably larger than the standalone JSON.
 MAX_REPORT_BYTES = 8 * 1024 * 1024
+MAX_REPORT_HTML_BYTES = 64 * 1024 * 1024
 
 
 class ReportLimitError(ValueError):
-    """Serialized report JSON exceeds the shared read/write budget."""
+    """A serialized report exceeds its representation-specific read/write budget."""
 
 
 def _escape(value: object) -> str:
@@ -156,11 +158,33 @@ th {{white-space:nowrap; overflow-wrap:normal}}
 """
 
 
+def report_file_limit(name: str) -> int:
+    """Return the byte ceiling for the named report representation."""
+    if name == "report.json":
+        return MAX_REPORT_BYTES
+    if name == "report.html":
+        return MAX_REPORT_HTML_BYTES
+    raise ValueError("Unsupported report file.")
+
+
+def check_report_file_size(name: str, payload: bytes) -> None:
+    """Refuse bytes that the matching reader would reject."""
+    if len(payload) > report_file_limit(name):
+        kind = "JSON" if name == "report.json" else "HTML"
+        raise ReportLimitError(f"Report {kind} exceeds the shared read/write limit.")
+
+
 def report_json_bytes(report: Report) -> bytes:
     """Encode report JSON, refusing a file the matching reader cannot load."""
     payload = (report.model_dump_json(indent=2) + "\n").encode("utf-8")
-    if len(payload) > MAX_REPORT_BYTES:
-        raise ReportLimitError("Report JSON exceeds the shared read/write limit.")
+    check_report_file_size("report.json", payload)
+    return payload
+
+
+def report_html_bytes(report: Report) -> bytes:
+    """Encode inert HTML within its own bounded read/write ceiling."""
+    payload = render_html(report).encode("utf-8")
+    check_report_file_size("report.html", payload)
     return payload
 
 
@@ -205,7 +229,9 @@ def read_report_html(path: Path) -> str:
     """Load the HTML saved in the same generation as ``read_report``."""
     parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        return read_case_report_file(parent, "report.html", MAX_REPORT_BYTES).decode("utf-8")
+        return read_case_report_file(parent, "report.html", MAX_REPORT_HTML_BYTES).decode("utf-8")
+    except ResourceLimitError:
+        raise ReportLimitError("Report HTML exceeds the shared read/write limit.") from None
     finally:
         os.close(parent)
 
@@ -374,11 +400,17 @@ def open_output_parent(output: Path) -> int:
         raise FileExistsError(name)
     descriptor = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-    except FileNotFoundError:
-        return descriptor
-    os.close(descriptor)
-    raise FileExistsError(name)
+        try:
+            os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            # Ownership transfers only after this successful preflight.
+            return descriptor
+        raise FileExistsError(name)
+    except BaseException:
+        # A permission change, I/O failure or interruption after open must not
+        # leak the caller-invisible descriptor or alter the rejection.
+        os.close(descriptor)
+        raise
 
 
 def _rename_noreplace(
@@ -478,6 +510,7 @@ def write_case(
     ).hexdigest() or report.provenance.raw_bytes != len(raw):
         raise ValueError("Report provenance does not match the original bytes.")
     payload = report_json_bytes(report)
+    html_bytes = report_html_bytes(report)
     # Parent must already exist. Do not create a hierarchy derived from message data.
     output = output.absolute()
     name = output.name
@@ -517,7 +550,6 @@ def write_case(
         os.mkdir(name, mode=0o700, dir_fd=staging_root)
         case = _open_created(staging_root, name)
         os.fchmod(case, 0o700)
-        html_bytes = render_html(report).encode("utf-8")
         generation = f".report-{uuid4().hex}"
         os.mkdir(generation, mode=0o700, dir_fd=case)
         # Hold this inode through publish or rollback. The generation is a

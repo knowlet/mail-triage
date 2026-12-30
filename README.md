@@ -21,6 +21,8 @@ mkdir -p reports
 ```
 
 The offline command writes `original.eml`, `report.json` and `report.html`.
+The encoded JSON is limited to 8 MiB and the inert HTML to 64 MiB, because
+HTML includes escaped text plus the JSON. Reads and writes share each limit.
 Open the HTML file locally; no listener or background service is required.
 Directories use `0700`, files use `0600`, and existing output paths are refused.
 Use a new directory on each run. Keep real cases outside source control.

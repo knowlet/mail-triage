@@ -32,7 +32,7 @@ from mail_triage.reporting import (
     ReportLimitError,
     open_output_parent,
     read_case_report_file,
-    render_html,
+    report_html_bytes,
     report_json_bytes,
     write_case,
 )
@@ -425,6 +425,8 @@ def _verify_report_generation(directory: int, name: str, generated: int) -> None
 
 def _write_report_generation(directory: int, payload: dict[str, bytes]) -> tuple[str, int]:
     """Stage one complete pair and transfer ownership of the directory fd."""
+    for filename in _REPORT_PAIR:
+        reporting.check_report_file_size(filename, payload[filename])
     name = f".report-{uuid4().hex}"
     os.mkdir(name, 0o700, dir_fd=directory)
     generated = reporting._open_created(directory, name)
@@ -515,7 +517,7 @@ def _publish(directory: int, files: list[tuple[str, bytes]]) -> None:
                     )
                 if filename not in report_payload:
                     report_payload[filename] = read_case_report_file(
-                        directory, filename, reporting.MAX_REPORT_BYTES
+                        directory, filename, reporting.report_file_limit(filename)
                     )
             generation, generated = _write_report_generation(directory, report_payload)
             rest.append(("report-view", (generation + "\n").encode()))
@@ -887,7 +889,7 @@ async def resume_assemblyline_case(
             )
         # Reject an unreadable or oversized snapshot before replacing any file.
         report_bytes = report_json_bytes(report)
-        html_bytes = render_html(report).encode()
+        html_bytes = report_html_bytes(report)
         files = _analysis_files(analysis)
         if run is not None:
             files.append(
@@ -1045,7 +1047,7 @@ async def _ingest_with_parent(
                 directory,
                 [
                     ("report.json", report_json_bytes(report)),
-                    ("report.html", render_html(report).encode()),
+                    ("report.html", report_html_bytes(report)),
                 ],
             )
             analysis = (
@@ -1110,7 +1112,7 @@ async def _ingest_with_parent(
         )
         connector_bytes = _model_bytes(run, MAX_CONNECTORS_BYTES, "connectors_too_large")
         report_bytes = report_json_bytes(report)
-        html_bytes = render_html(report).encode()
+        html_bytes = report_html_bytes(report)
         _publish(
             directory,
             [
